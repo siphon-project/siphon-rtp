@@ -154,6 +154,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `RecordingEndReason`. Fax state is not checkpointed for HA. Tested end to end against a live T.38
   sender over the loopback datapath; Pillow and ImageMagick read the files the engine wrote back to
   the rows sent.
+- **Fax transmission over T.38: `fax_send`.** Arms an answered single-leg call (`answer_local`, or
+  `offer_local` once answered) as the fax sender, from a TIFF Class F file read and checked at the
+  verb (`fax-bad-tiff`, `fax-bad-path`). The same switch to T.38 starts the engine's T.30
+  transmitter; each page is coded for the receiver's DCS off the reactor, the first one as soon as
+  the DCS goes out so it is ready before the training check ends, with fine pages reduced to
+  standard for a receiver without fine. `fax_page` follows the receiver's answer to each page,
+  `fax_completed` its confirmation of the last one. Both terminals now share one source gate, actor
+  and registry. Tested end to end against a live T.38 receiver whose decoded rows match the file.
 
 ### Fixed
 

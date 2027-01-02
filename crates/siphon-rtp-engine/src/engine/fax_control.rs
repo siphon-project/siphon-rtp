@@ -1,5 +1,5 @@
-//! The fax verbs of a single-leg call: `fax_receive` arms the engine as the call's fax receiver,
-//! the peer's switch to T.38 (an image-only re-offer, delivered as another `answer_local`) starts
+//! The fax verbs of a single-leg call: `fax_receive` and `fax_send` arm the engine as the call's
+//! fax receiver or sender, the peer's switch to T.38 (an image-only re-offer, delivered as another `answer_local`) starts
 //! the terminal ([`crate::fax_terminal`]) on a new image endpoint, and `fax_stop` or the call's end
 //! stops it.
 //!
@@ -9,17 +9,19 @@
 //! (`PlayFinished` / `RecordingFinished` reason `fax`), and new ones are refused `fax-active`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction};
-use siphon_rtp_fax::t30::ReceiverConfig;
-use siphon_rtp_fax::terminal::{LinkConfig, ReceivingConfig};
+use siphon_rtp_fax::t30::{ReceiverConfig, TransmitterConfig};
+use siphon_rtp_fax::terminal::{LinkConfig, ReceivingConfig, SendingConfig};
+use siphon_rtp_fax::tiff::Document;
 use siphon_rtp_proto::{
     CmdResult, Command, Event, FaxDirection, FaxFailReason, FaxStatus, FaxTransport, PlayEndReason,
     ProfileFlags, RecordingEndReason, FAX_MIN_RATE_BPS,
 };
 use tokio::sync::watch;
 
-use crate::fax_terminal::{FaxProgress, FaxReceiveConfig};
+use crate::fax_terminal::{FaxProgress, FaxReceiveConfig, FaxSendConfig};
 use crate::media_pipeline::MediaControl;
 use crate::sdp::{self, t38, EngineMedia, ImageMediaInfo, ImageTransport, ParsedSdp};
 
@@ -27,9 +29,62 @@ use super::local_origin::LocalOrigin;
 use super::negotiate::{apply_received_from, bridge_source_filter};
 use super::{error_result, ok_empty, ok_sdp, ClientId, Engine, LegBind, PipelineKind};
 
-/// A call's armed fax: what `fax_receive` asked for, and the running terminal once the peer has
-/// switched to T.38.
-#[derive(Debug)]
+/// The largest file `fax_send` reads. A fine A4 page coded MMR is tens of kilobytes, so this is
+/// hundreds of pages; it bounds what the engine holds for the life of the fax.
+const MAX_SEND_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What the armed fax does with its document.
+#[derive(Debug, Clone)]
+pub(super) enum ArmedRole {
+    /// Receive into `path`: `partial` is `<path>.partial`, created when the fax was armed; the
+    /// pages are written there first.
+    Receive { partial: PathBuf },
+    /// Send the file at `path`, read and checked when the fax was armed.
+    Send(SendDocument),
+}
+
+/// A document to send: the file's bytes and what the transmitter needs to know about them.
+#[derive(Clone)]
+pub(super) struct SendDocument {
+    bytes: Arc<[u8]>,
+    pages: u32,
+    /// Any page is fine: the session asks for fine, and standard pages are sent with each line
+    /// twice.
+    fine: bool,
+}
+
+impl std::fmt::Debug for SendDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SendDocument")
+            .field("bytes", &self.bytes.len())
+            .field("pages", &self.pages)
+            .field("fine", &self.fine)
+            .finish()
+    }
+}
+
+impl ArmedRole {
+    fn direction(&self) -> FaxDirection {
+        match self {
+            Self::Receive { .. } => FaxDirection::Receive,
+            Self::Send(_) => FaxDirection::Send,
+        }
+    }
+
+    /// Undo what arming left on disk: a reception's empty temporary file.
+    async fn discard(&self) {
+        if let Self::Receive { partial } = self {
+            if let Err(error) = tokio::fs::remove_file(partial).await {
+                tracing::debug!(target: "siphon_rtp::fax", %error, "no temporary fax file to remove");
+            }
+        }
+    }
+}
+
+/// A call's armed fax: what `fax_receive` or `fax_send` asked for, and the running terminal once
+/// the peer has switched to T.38.
+#[derive(Debug, Clone)]
 pub(super) struct FaxArm {
     pub(super) fax_id: String,
     /// The tag the verb named, for every event.
@@ -37,8 +92,7 @@ pub(super) struct FaxArm {
     /// The SIP `Call-ID` for every event: the verb's, else the call's own.
     pub(super) sip_call_id: Option<String>,
     pub(super) path: PathBuf,
-    /// `<path>.partial`, created when the fax was armed; the pages are written there first.
-    pub(super) partial: PathBuf,
+    pub(super) role: ArmedRole,
     pub(super) local_station_id: Option<String>,
     pub(super) ecm: bool,
     pub(super) max_rate_bps: Option<u32>,
@@ -68,7 +122,7 @@ impl FaxArm {
             .map_or(0, |progress| progress.borrow().pages);
         Some(FaxStatus {
             fax_id: self.fax_id.clone(),
-            direction: FaxDirection::Receive,
+            direction: self.role.direction(),
             transport: self.progress.as_ref().map(|_| FaxTransport::T38),
             pages,
         })
@@ -86,14 +140,61 @@ fn fax_refusal(verb: &str, token: &str, detail: &str) -> CmdResult {
     error_result(verb, &format!("fax-{token}: {detail}"))
 }
 
-/// The arguments of `fax_receive`.
-pub(super) struct FaxReceiveRequest {
+/// The image stream a switched fax runs on, and its gate.
+struct FaxStream {
+    endpoint: siphon_rtp_datapath::EndpointId,
+    accepted_source: siphon_rtp_datapath::SourceFilter,
+    learns: bool,
+    egress_dst: std::net::SocketAddr,
+}
+
+/// The arguments of `fax_receive` and `fax_send`.
+pub(super) struct FaxRequest {
     pub(super) path: String,
     pub(super) local_station_id: Option<String>,
     pub(super) ecm: Option<bool>,
     pub(super) max_rate_bps: Option<u32>,
     pub(super) sip_call_id: Option<String>,
 }
+
+impl FaxRequest {
+    /// The checks both verbs share; the path when they pass.
+    fn check(&self, verb: &str) -> Result<PathBuf, Box<CmdResult>> {
+        if self
+            .max_rate_bps
+            .is_some_and(|rate| rate < FAX_MIN_RATE_BPS)
+        {
+            return Err(Box::new(fax_refusal(
+                verb,
+                "bad-rate",
+                &format!("max_rate_bps is below the slowest T.30 rate, {FAX_MIN_RATE_BPS} bit/s"),
+            )));
+        }
+        if let Some(Err(reason)) = self
+            .sip_call_id
+            .as_deref()
+            .map(super::validate_sip_call_id_value)
+        {
+            return Err(Box::new(fax_refusal(verb, "bad-sip-call-id", &reason)));
+        }
+        let path = PathBuf::from(&self.path);
+        if !path.is_absolute() {
+            return Err(Box::new(fax_refusal(
+                verb,
+                "bad-path",
+                "the path must be absolute",
+            )));
+        }
+        Ok(path)
+    }
+}
+
+/// A placeholder T.38 link for checking a terminal's configuration before any session exists.
+const CHECK_LINK: LinkConfig = LinkConfig {
+    version: 0,
+    redundancy: 0,
+    max_datagram: t38::ENGINE_MAX_DATAGRAM as usize,
+};
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Arm the call as a fax receiver ([`Command::FaxReceive`]).
@@ -102,45 +203,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         client: ClientId,
         call_id: &str,
         from_tag: &str,
-        request: FaxReceiveRequest,
+        request: FaxRequest,
     ) -> CmdResult {
         const VERB: &str = "fax_receive";
-        let instance = match self.fax_armable(client, call_id) {
+        let instance = match self.fax_armable(VERB, client, call_id) {
             Ok(instance) => instance,
             Err(refusal) => return *refusal,
         };
-        if request
-            .max_rate_bps
-            .is_some_and(|rate| rate < FAX_MIN_RATE_BPS)
-        {
-            return fax_refusal(
-                VERB,
-                "bad-rate",
-                &format!("max_rate_bps is below the slowest T.30 rate, {FAX_MIN_RATE_BPS} bit/s"),
-            );
-        }
-        if let Some(Err(reason)) = request
-            .sip_call_id
-            .as_deref()
-            .map(super::validate_sip_call_id_value)
-        {
-            return fax_refusal(VERB, "bad-sip-call-id", &reason);
-        }
-        let path = PathBuf::from(&request.path);
-        if !path.is_absolute() {
-            return fax_refusal(VERB, "bad-path", "the path must be absolute");
-        }
+        let path = match request.check(VERB) {
+            Ok(path) => path,
+            Err(refusal) => return *refusal,
+        };
         // Validate the station id the terminal will send (T.30 §5.3.6.2.4) now, not at the switch.
         let receiver = ReceiverConfig {
             local_ident: request.local_station_id.clone().unwrap_or_default(),
             ..ReceiverConfig::default()
         };
         if let Err(error) = siphon_rtp_fax::terminal::ReceivingTerminal::new(ReceivingConfig {
-            link: LinkConfig {
-                version: 0,
-                redundancy: 0,
-                max_datagram: usize::from(t38::ENGINE_MAX_DATAGRAM),
-            },
+            link: CHECK_LINK,
             receiver,
         }) {
             return fax_refusal(VERB, "bad-station-id", &error.to_string());
@@ -155,13 +235,82 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &format!("create {}: {error}", partial.display()),
             );
         }
-        // Checked again: the call may have changed while the file was created.
-        match self.fax_armable(client, call_id) {
+        self.commit_fax_arm(
+            VERB,
+            client,
+            (call_id, from_tag, instance),
+            request,
+            path,
+            ArmedRole::Receive { partial },
+        )
+        .await
+    }
+
+    /// Arm the call as a fax sender ([`Command::FaxSend`]): the file is read and checked here.
+    pub(super) async fn fax_send(
+        &self,
+        client: ClientId,
+        call_id: &str,
+        from_tag: &str,
+        request: FaxRequest,
+    ) -> CmdResult {
+        const VERB: &str = "fax_send";
+        let instance = match self.fax_armable(VERB, client, call_id) {
+            Ok(instance) => instance,
+            Err(refusal) => return *refusal,
+        };
+        let path = match request.check(VERB) {
+            Ok(path) => path,
+            Err(refusal) => return *refusal,
+        };
+        let document = match read_send_document(&path).await {
+            Ok(document) => document,
+            Err((token, detail)) => return fax_refusal(VERB, token, &detail),
+        };
+        // Validate the station id (T.30 §5.3.6.2.4) and the document's shape against the
+        // transmitter now, not at the switch.
+        if let Err(error) = siphon_rtp_fax::terminal::SendingTerminal::new(SendingConfig {
+            link: CHECK_LINK,
+            transmitter: transmitter_config(
+                request.local_station_id.as_deref(),
+                request.ecm.unwrap_or(true),
+                &document,
+                request.max_rate_bps,
+            ),
+        }) {
+            return fax_refusal(VERB, "bad-station-id", &error.to_string());
+        }
+        self.commit_fax_arm(
+            VERB,
+            client,
+            (call_id, from_tag, instance),
+            request,
+            path,
+            ArmedRole::Send(document),
+        )
+        .await
+    }
+
+    /// The part of arming both verbs share, once the request has passed its checks: end what would
+    /// talk over the fax and put the arm on the call, if it is still the call that was checked
+    /// (`call.0`, `.1` and its creation `instance`, `.2`) and still unarmed.
+    async fn commit_fax_arm(
+        &self,
+        verb: &'static str,
+        client: ClientId,
+        call: (&str, &str, u64),
+        request: FaxRequest,
+        path: PathBuf,
+        role: ArmedRole,
+    ) -> CmdResult {
+        let (call_id, from_tag, instance) = call;
+        // Checked again: the call may have changed while the file was read or created.
+        match self.fax_armable(verb, client, call_id) {
             Ok(current) if current == instance => {}
             other => {
-                let _ = tokio::fs::remove_file(&partial).await;
+                role.discard().await;
                 return other.err().map_or_else(
-                    || fax_refusal(VERB, "already-armed", "the call changed while it was armed"),
+                    || fax_refusal(verb, "already-armed", "the call changed while it was armed"),
                     |refusal| *refusal,
                 );
             }
@@ -184,23 +333,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .get_mut(call_id)
             .filter(|call| call.instance == instance)
         else {
-            let _ = tokio::fs::remove_file(&partial).await;
+            role.discard().await;
             return super::unknown_call(call_id);
         };
-        if call.fax.as_ref().is_some_and(|arm| !arm.finished()) {
+        // The stops above awaited: whatever made the call armable (a single leg on the engine's
+        // own media pipeline, answered, unarmed) is checked again, here, where nothing can change it.
+        if let Some(refusal) = arm_refusal(verb, &call) {
             drop(call);
-            let _ = tokio::fs::remove_file(&partial).await;
-            return fax_refusal(VERB, "already-armed", "a fax is already armed on the call");
+            role.discard().await;
+            return refusal;
         }
         let sip_call_id = request
             .sip_call_id
             .or_else(|| call.near_sip_call_id.clone());
+        let direction = role.direction();
         call.fax = Some(FaxArm {
             fax_id: fax_id.clone(),
             from_tag: from_tag.to_string(),
             sip_call_id,
             path,
-            partial,
+            role,
             local_station_id: request.local_station_id,
             ecm: request.ecm.unwrap_or(true),
             max_rate_bps: request.max_rate_bps,
@@ -208,7 +360,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             session: None,
         });
         drop(call);
-        tracing::info!(target: "siphon_rtp::fax", %call_id, %fax_id, "fax reception armed");
+        tracing::info!(target: "siphon_rtp::fax", %call_id, %fax_id, ?direction, "fax armed");
         let mut result = ok_empty();
         if let CmdResult::Ok { fax_id: slot, .. } = &mut result {
             *slot = Some(fax_id);
@@ -216,39 +368,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         result
     }
 
-    /// Whether `fax_receive` may arm `call_id`: a single-leg call on the engine's own media
-    /// pipeline, answered, not joined and not already armed. The call's creation instance when it may.
-    fn fax_armable(&self, client: ClientId, call_id: &str) -> Result<u64, Box<CmdResult>> {
-        const VERB: &str = "fax_receive";
+    /// Whether `verb` may arm `call_id`: a single-leg call on the engine's own media pipeline,
+    /// answered, not joined and not already armed. The call's creation instance when it may.
+    fn fax_armable(
+        &self,
+        verb: &str,
+        client: ClientId,
+        call_id: &str,
+    ) -> Result<u64, Box<CmdResult>> {
         let Some(call) = self.calls.get(call_id) else {
             return Err(Box::new(super::unknown_call(call_id)));
         };
         if !call.admits(client, call_id) {
             return Err(Box::new(super::unknown_call(call_id)));
         }
-        if call.pending_local_offer().is_some() {
-            return Err(Box::new(fax_refusal(
-                VERB,
-                "not-answered",
-                "the engine's offer is not answered yet",
-            )));
+        match arm_refusal(verb, &call) {
+            Some(refusal) => Err(Box::new(refusal)),
+            None => Ok(call.instance),
         }
-        if call.far.is_some() || call.seat.is_some() || call.pipeline != PipelineKind::Media {
-            return Err(Box::new(fax_refusal(
-                VERB,
-                "not-single-leg",
-                "only a single-leg call the engine answers on its own media pipeline \
-                 (answer_local or offer_local, no ws takeover) can receive a fax",
-            )));
-        }
-        if call.fax.as_ref().is_some_and(|arm| !arm.finished()) {
-            return Err(Box::new(fax_refusal(
-                VERB,
-                "already-armed",
-                "a fax is already armed on the call",
-            )));
-        }
-        Ok(call.instance)
     }
 
     /// Stop the call's armed or running fax ([`Command::FaxStop`]).
@@ -293,16 +430,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.udptl.terminals().stop(call_id, reason);
             return;
         }
-        if let Err(error) = tokio::fs::remove_file(&arm.partial).await {
-            tracing::debug!(target: "siphon_rtp::fax", %call_id, %error, "no temporary fax file to remove");
-        }
+        arm.role.discard().await;
         if let Some(events) = self.event_sink(owner) {
             let _ = events.try_send(Event::FaxFailed {
                 call_id: call_id.to_string(),
                 from_tag: arm.from_tag.clone(),
                 fax_id: arm.fax_id.clone(),
                 sip_call_id: arm.sip_call_id.clone(),
-                direction: FaxDirection::Receive,
+                direction: arm.role.direction(),
                 reason,
                 detail: None,
                 pages_transferred: 0,
@@ -390,28 +525,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call.owner,
                 call.near,
                 call.latch_off,
-                call.fax.as_ref().filter(|arm| !arm.finished()).map(|arm| {
-                    (
-                        arm.fax_id.clone(),
-                        arm.from_tag.clone(),
-                        arm.sip_call_id.clone(),
-                        arm.local_station_id.clone(),
-                        arm.ecm,
-                        arm.max_rate_bps,
-                        arm.path.clone(),
-                        arm.partial.clone(),
-                        arm.session,
-                    )
-                }),
+                call.fax.as_ref().filter(|arm| !arm.finished()).cloned(),
             )
         })?;
-        let Some((fax_id, from_tag, sip_call_id, station, ecm, max_rate, path, partial, session)) =
-            arm
-        else {
+        let Some(arm) = arm else {
             return Some(fax_refusal(
                 verb,
                 "not-armed",
-                "the offer switches the call to fax, and no fax_receive is armed on it",
+                "the offer switches the call to fax, and no fax_receive or fax_send is armed on it",
             ));
         };
         if image.transport != ImageTransport::Udptl {
@@ -421,7 +542,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "the engine's fax terminal speaks T.38 over UDPTL only",
             ));
         }
-        let negotiation = match t38::negotiate(&t38::parse_offer(offer), max_rate) {
+        let negotiation = match t38::negotiate(&t38::parse_offer(offer), arm.max_rate_bps) {
             Ok(negotiation) => negotiation,
             Err(refusal) => {
                 return Some(fax_refusal(verb, "t38-unsupported", &refusal.to_string()))
@@ -429,7 +550,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // A refresh of the switched session (RFC 4028, or a re-INVITE that changes nothing) is
         // answered on the endpoint the terminal already runs on.
-        if let Some(running) = session {
+        if let Some(running) = arm.session {
             if running != (image.remote, negotiation) {
                 return Some(fax_refusal(
                     verb,
@@ -469,9 +590,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The binding and the stop awaited: the fax must still be the one armed, not yet switched
         // (a `fax_stop`, a delete or another switch may have got in), or nothing starts.
         let still_armed = self.calls.get(call_id).is_some_and(|call| {
-            call.fax
-                .as_ref()
-                .is_some_and(|arm| arm.fax_id == fax_id && arm.session.is_none() && !arm.finished())
+            call.fax.as_ref().is_some_and(|current| {
+                current.fax_id == arm.fax_id && current.session.is_none() && !current.finished()
+            })
         });
         if !still_armed {
             self.release_endpoint(endpoint.id).await;
@@ -483,37 +604,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         let gate =
             apply_received_from(Some(image.remote), profile.received_from).unwrap_or(image.remote);
-        let config = FaxReceiveConfig {
-            call_id: call_id.to_string(),
-            from_tag: from_tag.clone(),
-            fax_id: fax_id.clone(),
-            sip_call_id: sip_call_id.clone(),
+        let stream = FaxStream {
             endpoint: endpoint.id,
             accepted_source: bridge_source_filter(profile, gate, latch_off.near),
             learns: !latch_off.near,
             egress_dst: gate,
-            terminal: ReceivingConfig {
-                link: LinkConfig {
-                    version: negotiation.version,
-                    redundancy: usize::from(negotiation.redundancy),
-                    max_datagram: usize::from(negotiation.peer_max_datagram),
-                },
-                receiver: ReceiverConfig {
-                    local_ident: station.unwrap_or_default(),
-                    ecm,
-                    max_bit_rate: Some(negotiation.max_bit_rate),
-                    ..ReceiverConfig::default()
-                },
-            },
-            path,
-            partial,
-            events: self.event_sink(owner),
         };
-        let progress = match self
-            .udptl
-            .terminals()
-            .register(config, self.datapath.clone())
-        {
+        let progress = match self.start_fax_terminal(call_id, owner, &arm, stream, &negotiation) {
             Ok(progress) => progress,
             Err(reason) => {
                 self.release_endpoint(endpoint.id).await;
@@ -551,14 +648,83 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(events) = self.event_sink(owner) {
             let _ = events.try_send(Event::FaxTransportChanged {
                 call_id: call_id.to_string(),
-                from_tag,
-                fax_id: fax_id.clone(),
-                sip_call_id,
+                from_tag: arm.from_tag.clone(),
+                fax_id: arm.fax_id.clone(),
+                sip_call_id: arm.sip_call_id.clone(),
                 transport: FaxTransport::T38,
             });
         }
-        tracing::info!(target: "siphon_rtp::fax", %call_id, %fax_id, version = negotiation.version, "switched to T.38; receiving a fax");
+        tracing::info!(target: "siphon_rtp::fax", %call_id, fax_id = %arm.fax_id, direction = ?arm.role.direction(), version = negotiation.version, "switched to T.38; the fax session starts");
         Some(answer)
+    }
+
+    /// Register the terminal `arm` asks for on `stream`, with the link the T.38 answer settled.
+    fn start_fax_terminal(
+        &self,
+        call_id: &str,
+        owner: ClientId,
+        arm: &FaxArm,
+        stream: FaxStream,
+        negotiation: &t38::T38Negotiation,
+    ) -> Result<watch::Receiver<FaxProgress>, String> {
+        let link = LinkConfig {
+            version: negotiation.version,
+            redundancy: usize::from(negotiation.redundancy),
+            max_datagram: usize::from(negotiation.peer_max_datagram),
+        };
+        let terminals = self.udptl.terminals();
+        match &arm.role {
+            ArmedRole::Receive { partial } => terminals.register(
+                FaxReceiveConfig {
+                    call_id: call_id.to_string(),
+                    from_tag: arm.from_tag.clone(),
+                    fax_id: arm.fax_id.clone(),
+                    sip_call_id: arm.sip_call_id.clone(),
+                    endpoint: stream.endpoint,
+                    accepted_source: stream.accepted_source,
+                    learns: stream.learns,
+                    egress_dst: stream.egress_dst,
+                    terminal: ReceivingConfig {
+                        link,
+                        receiver: ReceiverConfig {
+                            local_ident: arm.local_station_id.clone().unwrap_or_default(),
+                            ecm: arm.ecm,
+                            max_bit_rate: Some(negotiation.max_bit_rate),
+                            ..ReceiverConfig::default()
+                        },
+                    },
+                    path: arm.path.clone(),
+                    partial: partial.clone(),
+                    events: self.event_sink(owner),
+                },
+                self.datapath.clone(),
+            ),
+            ArmedRole::Send(document) => terminals.register_send(
+                FaxSendConfig {
+                    call_id: call_id.to_string(),
+                    from_tag: arm.from_tag.clone(),
+                    fax_id: arm.fax_id.clone(),
+                    sip_call_id: arm.sip_call_id.clone(),
+                    endpoint: stream.endpoint,
+                    accepted_source: stream.accepted_source,
+                    learns: stream.learns,
+                    egress_dst: stream.egress_dst,
+                    terminal: SendingConfig {
+                        link,
+                        transmitter: transmitter_config(
+                            arm.local_station_id.as_deref(),
+                            arm.ecm,
+                            document,
+                            Some(negotiation.max_bit_rate),
+                        ),
+                    },
+                    path: arm.path.clone(),
+                    document: Arc::clone(&document.bytes),
+                    events: self.event_sink(owner),
+                },
+                self.datapath.clone(),
+            ),
+        }
     }
 
     /// The T.38 answer on `endpoint`, with the engine's `o=` continuing the call's last description.
@@ -610,6 +776,96 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         endpoints
             .pop()
             .ok_or_else(|| "no image endpoint was bound".to_string())
+    }
+}
+
+/// Why `verb` may not arm `call`, if it may not: a fax needs a single-leg call on the engine's own
+/// media pipeline, answered, with no fax armed.
+fn arm_refusal(verb: &str, call: &super::Call) -> Option<CmdResult> {
+    if call.pending_local_offer().is_some() {
+        return Some(fax_refusal(
+            verb,
+            "not-answered",
+            "the engine's offer is not answered yet",
+        ));
+    }
+    if call.far.is_some() || call.seat.is_some() || call.pipeline != PipelineKind::Media {
+        return Some(fax_refusal(
+            verb,
+            "not-single-leg",
+            "only a single-leg call the engine answers on its own media pipeline \
+             (answer_local or offer_local, no ws takeover) can carry a fax",
+        ));
+    }
+    if call.fax.as_ref().is_some_and(|arm| !arm.finished()) {
+        return Some(fax_refusal(
+            verb,
+            "already-armed",
+            "a fax is already armed on the call",
+        ));
+    }
+    None
+}
+
+/// Read and check the file `fax_send` names: the refusal token and detail when it cannot be sent.
+async fn read_send_document(
+    path: &std::path::Path,
+) -> Result<SendDocument, (&'static str, String)> {
+    use tokio::io::AsyncReadExt;
+    let unreadable = |error: std::io::Error| ("bad-path", format!("{}: {error}", path.display()));
+    // One open, so the checks and the read are of the same file.
+    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
+    let metadata = file.metadata().await.map_err(unreadable)?;
+    // A FIFO or a device (`/dev/zero`) has no size to check and may never end.
+    if !metadata.is_file() {
+        return Err((
+            "bad-path",
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    // The read itself is bounded: a file that grows after the open cannot take more than the cap.
+    let mut bytes = Vec::new();
+    file.take(MAX_SEND_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(unreadable)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SEND_FILE_BYTES {
+        return Err((
+            "bad-tiff",
+            format!(
+                "{} is over the {MAX_SEND_FILE_BYTES} bytes the engine sends",
+                path.display()
+            ),
+        ));
+    }
+    let (pages, fine) = {
+        let document = Document::parse(&bytes).map_err(|error| ("bad-tiff", error.to_string()))?;
+        let pages = u32::try_from(document.pages().len())
+            .map_err(|_| ("bad-tiff", "too many pages".to_string()))?;
+        (pages, document.pages().iter().any(|page| page.fine))
+    };
+    Ok(SendDocument {
+        bytes: Arc::from(bytes),
+        pages,
+        fine,
+    })
+}
+
+/// The transmitter for `document` as the request asks, capped at `max_bit_rate` (the T.38
+/// session's `T38MaxBitRate`) once one is known.
+fn transmitter_config(
+    local_station_id: Option<&str>,
+    ecm: bool,
+    document: &SendDocument,
+    max_bit_rate: Option<u32>,
+) -> TransmitterConfig {
+    TransmitterConfig {
+        local_ident: local_station_id.unwrap_or_default().to_string(),
+        pages: document.pages,
+        fine: document.fine,
+        ecm,
+        max_bit_rate,
+        ..TransmitterConfig::default()
     }
 }
 

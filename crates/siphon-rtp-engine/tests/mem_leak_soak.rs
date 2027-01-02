@@ -625,13 +625,15 @@ async fn answer_local_replace_and_refusal_do_not_leak() {
     gate.assert_no_leak();
 }
 
-/// Churn one fax call through `answer_local → fax_receive → T.38 re-offer → delete`: the image
-/// endpoint, the terminal actor and its temporary file must all go with the call, and the actor must
-/// have sent its last event (`fax_failed`, reason `call_ended`) before the cycle is over.
-async fn fax_receive_switch_delete(
+/// Churn one fax call through `answer_local → fax_receive (or fax_send of `send`) → T.38
+/// re-offer → delete`: the image endpoint, the terminal actor and a reception's temporary file must
+/// all go with the call, and the actor must have sent its last event (`fax_failed`, reason
+/// `call_ended`) before the cycle is over.
+async fn fax_switch_delete(
     engine: &Engine<UdpLoopbackDatapath>,
     events: &mut siphon_rtp_engine::engine::ConnectionEvents,
     directory: &std::path::Path,
+    send: Option<&std::path::Path>,
     index: usize,
 ) {
     let call_id = format!("soak-fax-{index}");
@@ -647,22 +649,29 @@ async fn fax_receive_switch_delete(
         )
         .await;
     assert_ok(&answer, "answer_local");
-    let path = directory.join(format!("{index}.tif"));
-    let armed = engine
-        .handle(
-            CLIENT,
-            Command::FaxReceive {
-                call_id: call_id.clone(),
-                from_tag: "tag-a".into(),
-                path: path.display().to_string(),
-                local_station_id: None,
-                ecm: None,
-                max_rate_bps: None,
-                sip_call_id: Some(format!("{call_id}@soak.example.com")),
-            },
-        )
-        .await;
-    assert_ok(&armed, "fax_receive");
+    let sip_call_id = Some(format!("{call_id}@soak.example.com"));
+    let arm = match send {
+        Some(source) => Command::FaxSend {
+            call_id: call_id.clone(),
+            from_tag: "tag-a".into(),
+            path: source.display().to_string(),
+            local_station_id: None,
+            ecm: None,
+            max_rate_bps: None,
+            sip_call_id,
+        },
+        None => Command::FaxReceive {
+            call_id: call_id.clone(),
+            from_tag: "tag-a".into(),
+            path: directory.join(format!("{index}.tif")).display().to_string(),
+            local_station_id: None,
+            ecm: None,
+            max_rate_bps: None,
+            sip_call_id,
+        },
+    };
+    let armed = engine.handle(CLIENT, arm).await;
+    assert_ok(&armed, "arming the fax");
     let switched = engine
         .handle(
             CLIENT,
@@ -713,7 +722,7 @@ async fn fax_receive_switch_and_delete_do_not_leak() {
     let mut index = 0;
     while gate.needs_more_churn() {
         for _ in 0..gate.cycles_per_segment() {
-            fax_receive_switch_delete(&engine, &mut events, &directory, index).await;
+            fax_switch_delete(&engine, &mut events, &directory, None, index).await;
             index += 1;
         }
         quiesce().await;
@@ -730,6 +739,49 @@ async fn fax_receive_switch_and_delete_do_not_leak() {
             std::fs::read_dir(&directory).unwrap().count(),
             0,
             "no fax file left behind"
+        );
+        gate.sample().await;
+    }
+    gate.assert_no_leak();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fax_send_switch_and_delete_do_not_leak() {
+    let _serialized = SOAK.lock().await;
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (_generation, mut events) = engine.register_client_generation(CLIENT);
+    let directory =
+        std::env::temp_dir().join(format!("siphon-rtp-fax-send-soak-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("out.tif");
+    std::fs::write(
+        &source,
+        include_bytes!("../../siphon-rtp-fax/tests/fixtures/t38/source.tif"),
+    )
+    .unwrap();
+
+    let mut gate = LeakGate::new("fax_send switch/delete", 50, 50).await;
+    let mut index = 0;
+    while gate.needs_more_churn() {
+        for _ in 0..gate.cycles_per_segment() {
+            fax_switch_delete(&engine, &mut events, &directory, Some(&source), index).await;
+            index += 1;
+        }
+        quiesce().await;
+        assert_eq!(
+            engine.session_count(),
+            0,
+            "registry drained after every segment"
+        );
+        assert!(
+            engine.udptl().terminals().is_empty(),
+            "no fax terminal left"
+        );
+        assert_eq!(
+            std::fs::read_dir(&directory).unwrap().count(),
+            1,
+            "the source file alone, untouched"
         );
         gate.sample().await;
     }

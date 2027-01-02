@@ -234,8 +234,9 @@ pub struct UdptlRegistry {
     routes: DashMap<EndpointId, flume::Sender<UdptlInput>>,
     /// Call-id → the running actor.
     calls: DashMap<String, UdptlCallHandle>,
-    /// The fax streams the engine terminates rather than relays (`fax_receive`): the same redirect
-    /// stream, routed by the same endpoint lookup, so the dispatcher needs no second registry.
+    /// The fax streams the engine terminates rather than relays (`fax_receive`, `fax_send`): the
+    /// same redirect stream, routed by the same endpoint lookup, so the dispatcher needs no second
+    /// registry.
     terminals: crate::fax_terminal::FaxRegistry,
 }
 

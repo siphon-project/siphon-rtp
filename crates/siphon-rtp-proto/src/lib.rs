@@ -628,6 +628,38 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sip_call_id: Option<String>,
     },
+    /// Arm the engine as the fax sender on an answered single-leg call (`answer_local`, or an
+    /// `offer_local` call once answered). The file is read and checked when the verb arrives, so a
+    /// file the engine cannot send fails the verb, not the call. The session runs once the call is
+    /// on T.38, switched exactly as for [`Command::FaxReceive`]; each page is coded the way the
+    /// receiver's DIS allows (MMR, MR or MH; fine reduced to standard when it lacks fine).
+    ///
+    /// Accepted with a `fax_id`. [`Event::FaxPage`] follows the receiver's answer to each page,
+    /// [`Event::FaxCompleted`] its confirmation of the last one and DCN; [`Event::FaxFailed`]
+    /// counts the pages it confirmed.
+    ///
+    /// Refusals as for [`Command::FaxReceive`], with `bad-path` for a file that cannot be read and
+    /// `bad-tiff` for one outside the TIFF Class F profile the engine sends (one strip per page,
+    /// bilevel, 1728 pels wide, 204 by 98 or 196 dpi, MH, MR or MMR).
+    FaxSend {
+        call_id: String,
+        from_tag: String,
+        /// Absolute path of the TIFF Class F file to send.
+        path: String,
+        /// Our TSI number sent to the receiver (T.30 Table 3 characters: digits, `+` and space, at
+        /// most 20). Absent sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_station_id: Option<String>,
+        /// Send with error correction mode (T.30 Annex A) when the receiver has it. Absent ⇒ yes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ecm: Option<bool>,
+        /// The fastest rate to send at, in bit/s; absent for no cap. As for `fax_receive`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rate_bps: Option<u32>,
+        /// As for `fax_receive`: echoed on every `Fax*` event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sip_call_id: Option<String>,
+    },
     /// Stop an armed or running fax: the session ends with DCN, and [`Event::FaxFailed`] follows
     /// with [`FaxFailReason::Stopped`] and whatever pages were kept. Refused `fax_stop:
     /// fax-unknown-id` when `fax_id` is not the call's armed fax.
@@ -2208,7 +2240,7 @@ pub enum CmdResult {
         /// The SCTP stream identifier of the channel a [`Command::OpenDataChannel`] opened.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stream_id: Option<u16>,
-        /// The armed fax's identifier (`fax_receive`); every `Fax*` event carries it.
+        /// The armed fax's identifier (`fax_receive`, `fax_send`); every `Fax*` event carries it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fax_id: Option<String>,
         /// The call's fax while one is armed or running (`query`).
@@ -2375,7 +2407,8 @@ pub enum PlayEndReason {
     Superseded,
     /// Playback aborted — a decode / source error, or the leg was torn down mid-play.
     Error,
-    /// A fax was armed on the call ([`Command::FaxReceive`]): the fax terminal takes the leg.
+    /// A fax was armed on the call ([`Command::FaxReceive`], [`Command::FaxSend`]): the fax terminal
+    /// takes the leg.
     Fax,
     /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
     /// still arrives and still means "not completed". This engine never sends it.
@@ -2803,7 +2836,7 @@ pub enum Event {
         ecm: bool,
     },
     /// The fax ended without the whole document. Exactly one of this and [`Event::FaxCompleted`]
-    /// ends every accepted `fax_receive`.
+    /// ends every accepted `fax_receive` and `fax_send`.
     FaxFailed {
         call_id: String,
         from_tag: String,
@@ -4848,6 +4881,15 @@ mod tests {
                 ecm: Some(true),
                 max_rate_bps: Some(14_400),
                 sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
+            },
+            Command::FaxSend {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                path: "/tmp/out.tif".into(),
+                local_station_id: None,
+                ecm: None,
+                max_rate_bps: None,
+                sip_call_id: None,
             },
             Command::FaxStop {
                 call_id: "c".into(),

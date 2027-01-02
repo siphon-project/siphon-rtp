@@ -1,19 +1,22 @@
-//! The engine as a fax terminal: a T.30 receiver over T.38 on a single-leg call's image stream.
+//! The engine as a fax terminal: a T.30 receiver or transmitter over T.38 on a single-leg call's
+//! image stream.
 //!
 //! [`crate::udptl_pipeline`] relays a T.38 stream between two parties and never parses it. Here the
-//! engine *is* the remote fax machine's peer: the UDPTL datagrams the caller sends feed a
-//! [`ReceivingTerminal`] (`siphon-rtp-fax`), whose answers go back on the same endpoint, and the
-//! pages it receives are collected into a TIFF Class F file (RFC 2306).
+//! engine *is* the remote fax machine's peer: the UDPTL datagrams the remote sends feed a
+//! [`ReceivingTerminal`] or a `SendingTerminal` (`siphon-rtp-fax`), whose answers go back on the
+//! same endpoint. Received pages are collected into a TIFF Class F file (RFC 2306); pages to send
+//! come from one ([`SendCore`]).
 //!
 //! The datagram path is the relay's: `FlowAction::Redirect` (UDPTL is not RTP, so the datapath's
 //! RTP-only fast path would mis-demux it), the call's own signalled-source gate and a learn-once
 //! `OpaqueLatch` (docs/security-and-nat.md §4 layer 5g-ii), and `Ingress::record` for liveness.
 //!
-//! Split in two so the procedure is testable without a runtime: [`ReceiveCore`] takes datagrams,
-//! timer ticks and stop requests and hands out datagrams, events and [`PageWork`]; the actor
-//! (`run_fax_receive`) owns the mailbox and the timer, runs each finished page's decode, repair
-//! and TIFF append on the blocking pool (a few milliseconds, too long for a reactor thread), and
-//! writes the file with `tokio::fs` at the end: to `<path>.partial`, synced, then renamed.
+//! Split in two so the procedure is testable without a runtime: a [`FaxRole`] ([`ReceiveCore`] or
+//! [`SendCore`]) takes datagrams, timer ticks and stop requests and hands out datagrams, events and
+//! [`FaxWork`]; the actor (`run_fax`) owns the mailbox and the timer, runs the work on the blocking
+//! pool (a received page's decode, repair and TIFF append, or a page to send coded for the DCS: a
+//! few milliseconds, too long for a reactor thread), and for a reception writes the file with
+//! `tokio::fs` at the end: to `<path>.partial`, synced, then renamed.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -32,6 +35,9 @@ use tokio::sync::watch;
 
 use crate::ingress::{Ingress, Refusal, RefusalContext, RefusalLog};
 use crate::reply_latch::{OpaqueLatch, ReplyLatch};
+
+mod send;
+pub use send::{FaxSendConfig, PrepareWork, SendCore};
 
 /// Horizontal resolution of every page, as TIFF Class F records T.4's 8 pels/mm (RFC 2306 §4).
 const X_DPI: u32 = 204;
@@ -76,6 +82,132 @@ pub struct FaxProgress {
     pub pages: u32,
     /// The session is over (its last event has been sent).
     pub finished: bool,
+}
+
+/// The gate of one terminated T.38 stream: the layer-2 signalled-source filter, the layer-3
+/// learn-once latch (docs/security-and-nat.md §4 layer 5g-ii), and where answers go.
+pub(crate) struct StreamGate {
+    endpoint: EndpointId,
+    accepted_source: SourceFilter,
+    /// Whether the stream's source is learned (false for an `asymmetric` party, answered at its
+    /// signalled address only).
+    learns: bool,
+    source_latch: OpaqueLatch,
+    /// The signalled address until the peer's own datagrams move the latch.
+    egress_dst: SocketAddr,
+    refusals: RefusalLog,
+}
+
+impl StreamGate {
+    fn new(
+        endpoint: EndpointId,
+        accepted_source: SourceFilter,
+        learns: bool,
+        egress_dst: SocketAddr,
+    ) -> Self {
+        Self {
+            endpoint,
+            accepted_source,
+            learns,
+            source_latch: OpaqueLatch::default(),
+            egress_dst,
+            refusals: RefusalLog::default(),
+        }
+    }
+
+    /// Whether `packet` may reach the terminal. Only one that clears the gate and the latch does,
+    /// and only that one counts as activity.
+    fn admit(&mut self, packet: &RxPacket, call_id: &str) -> bool {
+        if packet.endpoint != self.endpoint {
+            return false;
+        }
+        let context = RefusalContext {
+            component: "fax-terminal",
+            call_id,
+            endpoint: packet.endpoint,
+            source: packet.source,
+            expected: self.accepted_source,
+        };
+        // Layer 2: the signalled-source gate (docs/security-and-nat.md §4 layer 2).
+        if !self.accepted_source.accepts(packet.source.ip()) {
+            self.refusals.log(Refusal::UnsignalledSource, context);
+            return false;
+        }
+        // Layer 3: learn once, never move (an opaque stream cannot prove a new source is the same
+        // stream; §4 layer 3).
+        if self.learns {
+            if self.source_latch.admit(packet.source) == ReplyLatch::Reject {
+                self.refusals.log(Refusal::NewSource, context);
+                return false;
+            }
+            if let Some(source) = self.source_latch.latched() {
+                self.egress_dst = source;
+            }
+        }
+        true
+    }
+}
+
+/// Finishing a page's data off the reactor: a received page's decode and file append, or the
+/// coding of a page to send.
+pub enum FaxWork {
+    Page(Box<PageWork>),
+    Prepare(Box<PrepareWork>),
+}
+
+impl FaxWork {
+    /// Run the work (a few milliseconds of CPU: on the blocking pool).
+    #[must_use]
+    pub fn run(self) -> Self {
+        match self {
+            Self::Page(work) => Self::Page(Box::new(work.run())),
+            Self::Prepare(work) => Self::Prepare(Box::new(work.run())),
+        }
+    }
+}
+
+/// One side of a fax session over T.38, without I/O: [`ReceiveCore`] or [`SendCore`]. The actor
+/// drives either the same way.
+pub trait FaxRole: Send + Sync + 'static {
+    /// The call is on T.38: the session starts.
+    fn start(&mut self, now: u64);
+    /// Take one redirected datagram; only one the stream's gate admits reaches the terminal.
+    fn datagram(&mut self, packet: &RxPacket, now: u64) -> Ingress;
+    /// Run the terminal's timers due at `now`.
+    fn tick(&mut self, now: u64);
+    /// When [`Self::tick`] or [`Self::poll_transmit`] is next needed.
+    #[must_use]
+    fn next_deadline(&self) -> Option<u64>;
+    /// The next datagram due at `now` into `out`, and where to send it.
+    fn poll_transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<SocketAddr>;
+    /// End the session for `reason`; `abandon` when its endpoint is going away: nothing more is
+    /// sent. A stop already under way keeps its reason, and an abandon still cuts its DCN short.
+    fn end(&mut self, reason: FaxFailReason, abandon: bool, now: u64);
+    /// End the session for `reason`: DCN for a stop, nothing more for a call that ended.
+    fn stop(&mut self, reason: FaxFailReason, now: u64) {
+        self.end(reason, reason == FaxFailReason::CallEnded, now);
+    }
+    /// Events for the controller, in order.
+    fn take_events(&mut self) -> std::vec::Drain<'_, Event>;
+    /// Pages kept (receive) or confirmed (send) so far.
+    #[must_use]
+    fn pages(&self) -> u32;
+    /// How the session ended, once it has and nothing more is owed.
+    fn ending(&mut self) -> Option<Ending>;
+    /// The event that closes the session: `written` is where a received document's pages are, or
+    /// why writing them failed (always `Ok(None)` for a document sent).
+    #[must_use]
+    fn final_event(&self, ending: &Ending, written: Result<Option<PathBuf>, String>) -> Event;
+    /// The image endpoint the session runs on.
+    #[must_use]
+    fn endpoint(&self) -> EndpointId;
+    /// The call, for logs.
+    #[must_use]
+    fn call_id(&self) -> &str;
+    /// Work to run off the reactor, if any is due.
+    fn take_job(&mut self) -> Option<FaxWork>;
+    /// Work comes back from [`FaxWork::run`].
+    fn job_done(&mut self, work: FaxWork, now: u64);
 }
 
 /// Why a page could not be collected.
@@ -181,12 +313,7 @@ pub struct ReceiveCore {
     fax_id: String,
     sip_call_id: Option<String>,
     path: PathBuf,
-    endpoint: EndpointId,
-    accepted_source: SourceFilter,
-    learns: bool,
-    source_latch: OpaqueLatch,
-    egress_dst: SocketAddr,
-    refusals: RefusalLog,
+    gate: StreamGate,
     terminal: ReceivingTerminal,
     /// The collector, writer and file, home unless a page is being finished off the reactor.
     collector: Option<PageCollector>,
@@ -237,12 +364,12 @@ impl ReceiveCore {
             fax_id: config.fax_id.clone(),
             sip_call_id: config.sip_call_id.clone(),
             path: config.path.clone(),
-            endpoint: config.endpoint,
-            accepted_source: config.accepted_source,
-            learns: config.learns,
-            source_latch: OpaqueLatch::default(),
-            egress_dst: config.egress_dst,
-            refusals: RefusalLog::default(),
+            gate: StreamGate::new(
+                config.endpoint,
+                config.accepted_source,
+                config.learns,
+                config.egress_dst,
+            ),
             terminal,
             collector: Some(collector),
             writer: Some(writer),
@@ -261,127 +388,6 @@ impl ReceiveCore {
             stop_reason: None,
             abandoned: false,
         })
-    }
-
-    /// Answer the call: CED, then CSI and DIS (T.30 §5.2).
-    pub fn start(&mut self, now: u64) {
-        self.terminal.start(now);
-        self.after(now);
-    }
-
-    /// Take one redirected datagram. Only one that clears the gate and the latch reaches the
-    /// terminal, and only that one counts as activity.
-    pub fn datagram(&mut self, packet: &RxPacket, now: u64) -> Ingress {
-        if packet.endpoint != self.endpoint {
-            return Ingress::Refused;
-        }
-        let context = RefusalContext {
-            component: "fax-terminal",
-            call_id: &self.call_id,
-            endpoint: packet.endpoint,
-            source: packet.source,
-            expected: self.accepted_source,
-        };
-        // Layer 2: the signalled-source gate (docs/security-and-nat.md §4 layer 2).
-        if !self.accepted_source.accepts(packet.source.ip()) {
-            self.refusals.log(Refusal::UnsignalledSource, context);
-            return Ingress::Refused;
-        }
-        // Layer 3: learn once, never move (an opaque stream cannot prove a new source is the same
-        // stream; §4 layer 3).
-        if self.learns {
-            if self.source_latch.admit(packet.source) == ReplyLatch::Reject {
-                self.refusals.log(Refusal::NewSource, context);
-                return Ingress::Refused;
-            }
-            if let Some(source) = self.source_latch.latched() {
-                self.egress_dst = source;
-            }
-        }
-        if self.ended.is_none() {
-            let Self {
-                terminal,
-                collector,
-                pending,
-                early_failure,
-                page_ended,
-                ..
-            } = self;
-            let received = terminal.receive(&packet.data, now, |data| match data {
-                PageData::Data(bytes) => match collector {
-                    Some(collector) => {
-                        if let Err(error) = collector.push(bytes) {
-                            early_failure.get_or_insert_with(|| error.to_string());
-                        }
-                    }
-                    None => pending.push_back(Pending::Data(bytes.to_vec())),
-                },
-                PageData::PageEnded => *page_ended = true,
-            });
-            if let Err(error) = received {
-                tracing::debug!(target: "siphon_rtp::fax", call_id = %self.call_id, %error, "undecodable UDPTL datagram dropped");
-            }
-            self.after(now);
-        }
-        Ingress::Accepted
-    }
-
-    /// Run the terminal's timers due at `now`.
-    pub fn tick(&mut self, now: u64) {
-        if self.ended.is_none() || !self.terminal.is_done() {
-            self.terminal.tick(now);
-            self.after(now);
-        }
-    }
-
-    /// When [`Self::tick`] or [`Self::poll_transmit`] is next needed.
-    #[must_use]
-    pub fn next_deadline(&self) -> Option<u64> {
-        if self.abandoned {
-            return None;
-        }
-        self.terminal.next_deadline()
-    }
-
-    /// The next datagram due at `now` into `out`, and where to send it. Nothing goes out after the
-    /// call ended.
-    pub fn poll_transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<SocketAddr> {
-        if self.abandoned {
-            return None;
-        }
-        match self.terminal.poll_transmit(now, out) {
-            Ok(true) => Some(self.egress_dst),
-            Ok(false) => None,
-            Err(error) => {
-                tracing::debug!(target: "siphon_rtp::fax", call_id = %self.call_id, %error, "T.38 packet over the peer's T38FaxMaxDatagram dropped");
-                // The link drops that packet and goes on; the next one may fit.
-                out.clear();
-                self.poll_transmit(now, out)
-            }
-        }
-    }
-
-    /// End the session for `reason`: DCN for a stop, nothing more for a call that ended.
-    pub fn stop(&mut self, reason: FaxFailReason, now: u64) {
-        self.end(reason, reason == FaxFailReason::CallEnded, now);
-    }
-
-    /// End the session for `reason`; `abandon` when its endpoint is going away: nothing more is
-    /// sent and the file is settled at once. A stop already under way keeps its reason, and an
-    /// abandon still cuts its DCN short.
-    pub fn end(&mut self, reason: FaxFailReason, abandon: bool, now: u64) {
-        self.abandoned |= abandon;
-        if self.stop_reason.is_some() {
-            return;
-        }
-        self.stop_reason = Some(reason);
-        self.terminal.stop(now);
-        self.after(now);
-        if self.ended.is_none() && !self.completed {
-            // A session already over keeps its own ending: a document received in full stays
-            // complete even if the stop lands while its DCN is still going out.
-            self.ended = Some((reason, None));
-        }
     }
 
     /// The page work to run off the reactor, if a page has just ended.
@@ -448,89 +454,6 @@ impl ReceiveCore {
                     return;
                 }
             }
-        }
-    }
-
-    /// Events for the controller, in order.
-    pub fn take_events(&mut self) -> std::vec::Drain<'_, Event> {
-        self.events.drain(..)
-    }
-
-    /// Pages kept so far.
-    #[must_use]
-    pub fn pages(&self) -> u32 {
-        u32::try_from(self.pages.len()).unwrap_or(u32::MAX)
-    }
-
-    /// How the session ended, once it has and nothing more is owed: every datagram out (unless the
-    /// call ended) and no page off the reactor. The file is handed over.
-    pub fn ending(&mut self) -> Option<Ending> {
-        if self.ended.is_none() && !self.completed {
-            return None;
-        }
-        if !self.abandoned && !self.terminal.is_done() {
-            return None;
-        }
-        // A page still being finished comes back before the file is settled.
-        let mut file = self.file.take()?;
-        // A page whose response never went out is not the receiver's, so not the file's.
-        if let Some((before, _)) = self.uncommitted.take() {
-            file = before;
-        }
-        let pages = self.pages();
-        let failure = if self.completed && self.ended.is_none() {
-            (pages == 0).then(|| {
-                (
-                    FaxFailReason::Unexpected,
-                    Some("the session ended without a page".to_string()),
-                )
-            })
-        } else {
-            self.ended.clone()
-        };
-        Some(Ending {
-            file,
-            pages,
-            failure,
-        })
-    }
-
-    /// The event that closes the session once its file is settled: `written` is the path the pages
-    /// are at, or why writing them failed.
-    #[must_use]
-    pub fn final_event(&self, ending: &Ending, written: Result<Option<PathBuf>, String>) -> Event {
-        let negotiated = self.terminal.negotiated();
-        let (failure, partial_path) = match (&ending.failure, written) {
-            (_, Err(detail)) => (Some((FaxFailReason::FileError, Some(detail))), None),
-            (None, Ok(_)) => (None, None),
-            (Some(failure), Ok(path)) => (Some(failure.clone()), path),
-        };
-        match failure {
-            None => Event::FaxCompleted {
-                call_id: self.call_id.clone(),
-                from_tag: self.from_tag.clone(),
-                fax_id: self.fax_id.clone(),
-                sip_call_id: self.sip_call_id.clone(),
-                direction: FaxDirection::Receive,
-                path: self.path.display().to_string(),
-                pages: self.pages.clone(),
-                remote_station_id: negotiated
-                    .and_then(|negotiated| negotiated.remote_ident.clone()),
-                transport: FaxTransport::T38,
-                rate_bps: negotiated.map_or(0, |negotiated| negotiated.rate.bit_rate()),
-                ecm: negotiated.is_some_and(|negotiated| negotiated.ecm_frame_size.is_some()),
-            },
-            Some((reason, detail)) => Event::FaxFailed {
-                call_id: self.call_id.clone(),
-                from_tag: self.from_tag.clone(),
-                fax_id: self.fax_id.clone(),
-                sip_call_id: self.sip_call_id.clone(),
-                direction: FaxDirection::Receive,
-                reason,
-                detail,
-                pages_transferred: ending.pages,
-                partial_path: partial_path.map(|path| path.display().to_string()),
-            },
         }
     }
 
@@ -657,6 +580,199 @@ impl ReceiveCore {
     }
 }
 
+impl FaxRole for ReceiveCore {
+    /// Answer the call: CED, then CSI and DIS (T.30 §5.2).
+    fn start(&mut self, now: u64) {
+        self.terminal.start(now);
+        self.after(now);
+    }
+
+    /// Take one redirected datagram. Only one that clears the gate and the latch reaches the
+    /// terminal, and only that one counts as activity.
+    fn datagram(&mut self, packet: &RxPacket, now: u64) -> Ingress {
+        if !self.gate.admit(packet, &self.call_id) {
+            return Ingress::Refused;
+        }
+        if self.ended.is_none() {
+            let Self {
+                terminal,
+                collector,
+                pending,
+                early_failure,
+                page_ended,
+                ..
+            } = self;
+            let received = terminal.receive(&packet.data, now, |data| match data {
+                PageData::Data(bytes) => match collector {
+                    Some(collector) => {
+                        if let Err(error) = collector.push(bytes) {
+                            early_failure.get_or_insert_with(|| error.to_string());
+                        }
+                    }
+                    None => pending.push_back(Pending::Data(bytes.to_vec())),
+                },
+                PageData::PageEnded => *page_ended = true,
+            });
+            if let Err(error) = received {
+                tracing::debug!(target: "siphon_rtp::fax", call_id = %self.call_id, %error, "undecodable UDPTL datagram dropped");
+            }
+            self.after(now);
+        }
+        Ingress::Accepted
+    }
+
+    /// Run the terminal's timers due at `now`.
+    fn tick(&mut self, now: u64) {
+        if self.ended.is_none() || !self.terminal.is_done() {
+            self.terminal.tick(now);
+            self.after(now);
+        }
+    }
+
+    /// When [`Self::tick`] or [`Self::poll_transmit`] is next needed.
+    fn next_deadline(&self) -> Option<u64> {
+        if self.abandoned {
+            return None;
+        }
+        self.terminal.next_deadline()
+    }
+
+    /// The next datagram due at `now` into `out`, and where to send it. Nothing goes out after the
+    /// call ended.
+    fn poll_transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<SocketAddr> {
+        if self.abandoned {
+            return None;
+        }
+        match self.terminal.poll_transmit(now, out) {
+            Ok(true) => Some(self.gate.egress_dst),
+            Ok(false) => None,
+            Err(error) => {
+                tracing::debug!(target: "siphon_rtp::fax", call_id = %self.call_id, %error, "T.38 packet over the peer's T38FaxMaxDatagram dropped");
+                // The link drops that packet and goes on; the next one may fit.
+                out.clear();
+                self.poll_transmit(now, out)
+            }
+        }
+    }
+
+    /// End the session for `reason`; `abandon` when its endpoint is going away: nothing more is
+    /// sent and the file is settled at once. A stop already under way keeps its reason, and an
+    /// abandon still cuts its DCN short.
+    fn end(&mut self, reason: FaxFailReason, abandon: bool, now: u64) {
+        self.abandoned |= abandon;
+        if self.stop_reason.is_some() {
+            return;
+        }
+        self.stop_reason = Some(reason);
+        self.terminal.stop(now);
+        self.after(now);
+        if self.ended.is_none() && !self.completed {
+            // A session already over keeps its own ending: a document received in full stays
+            // complete even if the stop lands while its DCN is still going out.
+            self.ended = Some((reason, None));
+        }
+    }
+
+    /// Events for the controller, in order.
+    fn take_events(&mut self) -> std::vec::Drain<'_, Event> {
+        self.events.drain(..)
+    }
+
+    /// Pages kept so far.
+    fn pages(&self) -> u32 {
+        u32::try_from(self.pages.len()).unwrap_or(u32::MAX)
+    }
+
+    /// How the session ended, once it has and nothing more is owed: every datagram out (unless the
+    /// call ended) and no page off the reactor. The file is handed over.
+    fn ending(&mut self) -> Option<Ending> {
+        if self.ended.is_none() && !self.completed {
+            return None;
+        }
+        if !self.abandoned && !self.terminal.is_done() {
+            return None;
+        }
+        // A page still being finished comes back before the file is settled.
+        let mut file = self.file.take()?;
+        // A page whose response never went out is not the receiver's, so not the file's.
+        if let Some((before, _)) = self.uncommitted.take() {
+            file = before;
+        }
+        let pages = self.pages();
+        let failure = if self.completed && self.ended.is_none() {
+            (pages == 0).then(|| {
+                (
+                    FaxFailReason::Unexpected,
+                    Some("the session ended without a page".to_string()),
+                )
+            })
+        } else {
+            self.ended.clone()
+        };
+        Some(Ending {
+            file,
+            pages,
+            failure,
+        })
+    }
+
+    /// The event that closes the session once its file is settled: `written` is the path the pages
+    /// are at, or why writing them failed.
+    fn final_event(&self, ending: &Ending, written: Result<Option<PathBuf>, String>) -> Event {
+        let negotiated = self.terminal.negotiated();
+        let (failure, partial_path) = match (&ending.failure, written) {
+            (_, Err(detail)) => (Some((FaxFailReason::FileError, Some(detail))), None),
+            (None, Ok(_)) => (None, None),
+            (Some(failure), Ok(path)) => (Some(failure.clone()), path),
+        };
+        match failure {
+            None => Event::FaxCompleted {
+                call_id: self.call_id.clone(),
+                from_tag: self.from_tag.clone(),
+                fax_id: self.fax_id.clone(),
+                sip_call_id: self.sip_call_id.clone(),
+                direction: FaxDirection::Receive,
+                path: self.path.display().to_string(),
+                pages: self.pages.clone(),
+                remote_station_id: negotiated
+                    .and_then(|negotiated| negotiated.remote_ident.clone()),
+                transport: FaxTransport::T38,
+                rate_bps: negotiated.map_or(0, |negotiated| negotiated.rate.bit_rate()),
+                ecm: negotiated.is_some_and(|negotiated| negotiated.ecm_frame_size.is_some()),
+            },
+            Some((reason, detail)) => Event::FaxFailed {
+                call_id: self.call_id.clone(),
+                from_tag: self.from_tag.clone(),
+                fax_id: self.fax_id.clone(),
+                sip_call_id: self.sip_call_id.clone(),
+                direction: FaxDirection::Receive,
+                reason,
+                detail,
+                pages_transferred: ending.pages,
+                partial_path: partial_path.map(|path| path.display().to_string()),
+            },
+        }
+    }
+
+    fn endpoint(&self) -> EndpointId {
+        self.gate.endpoint
+    }
+
+    fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
+    fn take_job(&mut self) -> Option<FaxWork> {
+        self.take_work().map(|work| FaxWork::Page(Box::new(work)))
+    }
+
+    fn job_done(&mut self, work: FaxWork, now: u64) {
+        if let FaxWork::Page(work) = work {
+            self.page_done(*work, now);
+        }
+    }
+}
+
 /// The controller's reason and detail for the terminal's own.
 fn fail_reason(reason: FailReason) -> (FaxFailReason, Option<String>) {
     let mapped = match reason {
@@ -680,8 +796,9 @@ fn fail_reason(reason: FailReason) -> (FaxFailReason, Option<String>) {
 /// What a running fax actor accepts.
 pub enum FaxInput {
     Packet(RxPacket),
-    PageDone(Box<PageWork>),
-    /// End the session; `abandon` when its endpoint is going away (see [`ReceiveCore::end`]).
+    /// Work back from the blocking pool.
+    Done(FaxWork),
+    /// End the session; `abandon` when its endpoint is going away (see [`FaxRole::end`]).
     Stop {
         reason: FaxFailReason,
         abandon: bool,
@@ -737,7 +854,7 @@ impl FaxRegistry {
         }
     }
 
-    /// Start the terminal for `config` over `datapath`. Its progress is published on the returned
+    /// Start receiving for `config` over `datapath`. Its progress is published on the returned
     /// channel.
     ///
     /// # Errors
@@ -751,34 +868,65 @@ impl FaxRegistry {
         D: Datapath + Clone + Send + 'static,
     {
         let core = ReceiveCore::new(&config)?;
+        Ok(self.spawn(
+            core,
+            config.call_id,
+            config.events,
+            Some((config.partial, config.path)),
+            datapath,
+        ))
+    }
+
+    /// Start sending for `config` over `datapath`, as [`Self::register`].
+    ///
+    /// # Errors
+    /// The terminal's refusal of its configuration, or a document it cannot send.
+    pub fn register_send<D>(
+        &self,
+        config: FaxSendConfig,
+        datapath: D,
+    ) -> Result<watch::Receiver<FaxProgress>, String>
+    where
+        D: Datapath + Clone + Send + 'static,
+    {
+        let core = SendCore::new(&config)?;
+        Ok(self.spawn(core, config.call_id, config.events, None, datapath))
+    }
+
+    fn spawn<C, D>(
+        &self,
+        core: C,
+        call_id: String,
+        events: Option<flume::Sender<Event>>,
+        file: Option<(PathBuf, PathBuf)>,
+        datapath: D,
+    ) -> watch::Receiver<FaxProgress>
+    where
+        C: FaxRole,
+        D: Datapath + Clone + Send + 'static,
+    {
+        let endpoint = core.endpoint();
         let (mailbox, inbox) = flume::bounded(MAILBOX);
         let (progress, watcher) = watch::channel(FaxProgress::default());
-        self.routes.insert(config.endpoint, mailbox.clone());
-        let task = tokio::spawn(run_fax_receive(
+        self.routes.insert(endpoint, mailbox.clone());
+        let task = tokio::spawn(run_fax(
             core,
             ActorIo {
                 inbox,
                 mailbox: mailbox.clone(),
                 datapath,
-                events: config.events,
+                events,
                 progress,
-                partial: config.partial,
-                path: config.path,
+                file,
             },
         ));
-        if let Some(previous) = self.calls.insert(
-            config.call_id,
-            FaxHandle {
-                mailbox,
-                endpoint: config.endpoint,
-            },
-        ) {
+        if let Some(previous) = self.calls.insert(call_id, FaxHandle { mailbox, endpoint }) {
             // One terminal per call: a replaced one is abandoned as if its call had ended.
             self.routes.remove(&previous.endpoint);
             send_stop(&previous.mailbox, FaxFailReason::CallEnded, true);
         }
         drop(task);
-        Ok(watcher)
+        watcher
     }
 
     /// Stop the call's terminal for `reason`: it sends DCN, settles its file and sends its last
@@ -820,13 +968,14 @@ struct ActorIo<D> {
     datapath: D,
     events: Option<flume::Sender<Event>>,
     progress: watch::Sender<FaxProgress>,
-    partial: PathBuf,
-    path: PathBuf,
+    /// For a reception: the temporary file and the finished one.
+    file: Option<(PathBuf, PathBuf)>,
 }
 
-/// The async actor of one fax reception.
-async fn run_fax_receive<D>(mut core: ReceiveCore, io: ActorIo<D>)
+/// The async actor of one fax session.
+async fn run_fax<C, D>(mut core: C, io: ActorIo<D>)
 where
+    C: FaxRole,
     D: Datapath + Send + Sync + 'static,
 {
     let start = tokio::time::Instant::now();
@@ -863,15 +1012,16 @@ where
                 core.datagram(&packet, at)
                     .record(&io.datapath, packet.endpoint);
             }
-            FaxInput::PageDone(work) => core.page_done(*work, at),
+            FaxInput::Done(work) => core.job_done(work, at),
             FaxInput::Stop { reason, abandon } => core.end(reason, abandon, at),
         }
     }
 }
 
-/// Send what is due, publish events and progress, and hand a finished page to the blocking pool.
-async fn flush<D>(core: &mut ReceiveCore, io: &ActorIo<D>, now: u64, datagram: &mut Vec<u8>)
+/// Send what is due, publish events and progress, and hand due work to the blocking pool.
+async fn flush<C, D>(core: &mut C, io: &ActorIo<D>, now: u64, datagram: &mut Vec<u8>)
 where
+    C: FaxRole,
     D: Datapath,
 {
     loop {
@@ -879,7 +1029,11 @@ where
         let Some(destination) = core.poll_transmit(now, datagram) else {
             break;
         };
-        if let Err(error) = io.datapath.send(core.endpoint, destination, datagram).await {
+        if let Err(error) = io
+            .datapath
+            .send(core.endpoint(), destination, datagram)
+            .await
+        {
             tracing::debug!(target: "siphon_rtp::fax", %error, "fax-terminal send failed");
         }
     }
@@ -894,32 +1048,37 @@ where
         progress.pages = pages;
         changed
     });
-    if let Some(work) = core.take_work() {
+    if let Some(work) = core.take_job() {
         let mailbox = io.mailbox.clone();
         tokio::task::spawn_blocking(move || {
             let done = work.run();
-            let _ = mailbox.send(FaxInput::PageDone(Box::new(done)));
+            let _ = mailbox.send(FaxInput::Done(done));
         });
     }
 }
 
-/// Write the pages to `<path>.partial`, sync, rename into place, and send the last event. A
-/// session that kept no page leaves no file.
-async fn settle<D>(core: &ReceiveCore, ending: Ending, io: &ActorIo<D>) {
-    let written = if ending.pages == 0 {
-        if let Err(error) = tokio::fs::remove_file(&io.partial).await {
-            tracing::debug!(target: "siphon_rtp::fax", %error, "no temporary fax file to remove");
+/// A reception's pages to `<path>.partial`, synced and renamed into place (none kept leaves no
+/// file), then the last event.
+async fn settle<C: FaxRole, D>(core: &C, ending: Ending, io: &ActorIo<D>) {
+    let written = match &io.file {
+        None => Ok(None),
+        Some((partial, _)) if ending.pages == 0 => {
+            if let Err(error) = tokio::fs::remove_file(partial).await {
+                tracing::debug!(target: "siphon_rtp::fax", %error, "no temporary fax file to remove");
+            }
+            Ok(None)
         }
-        Ok(None)
-    } else {
-        write_file(&io.partial, &io.path, &ending.file)
-            .await
-            .map(|()| Some(io.path.clone()))
+        Some((partial, path)) => {
+            let written = write_file(partial, path, &ending.file)
+                .await
+                .map(|()| Some(path.clone()));
+            if let Err(detail) = &written {
+                tracing::warn!(target: "siphon_rtp::fax", call_id = %core.call_id(), %detail, "could not write the received fax");
+                let _ = tokio::fs::remove_file(partial).await;
+            }
+            written
+        }
     };
-    if let Err(detail) = &written {
-        tracing::warn!(target: "siphon_rtp::fax", call_id = %core.call_id, %detail, "could not write the received fax");
-        let _ = tokio::fs::remove_file(&io.partial).await;
-    }
     let event = core.final_event(&ending, written);
     // The fax's one closing event: worth a short wait on a full queue, unlike the per-page ones, but
     // never an unbounded one on a controller that stopped reading.
@@ -928,7 +1087,7 @@ async fn settle<D>(core: &ReceiveCore, ending: Ending, io: &ActorIo<D>) {
             .await
             .is_err()
         {
-            tracing::warn!(target: "siphon_rtp::fax", call_id = %core.call_id, "the controller's event queue stayed full; the fax's closing event was dropped");
+            tracing::warn!(target: "siphon_rtp::fax", call_id = %core.call_id(), "the controller's event queue stayed full; the fax's closing event was dropped");
         }
     }
     io.progress.send_modify(|progress| {

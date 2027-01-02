@@ -18,12 +18,14 @@ use std::collections::VecDeque;
 
 use crate::error::FaxCodecError;
 use crate::t30::receiver::Millis;
-use crate::t30::session::{Coding, Negotiated};
+use crate::t30::session::Negotiated;
 use crate::t30::{
     Frame, SignallingRate, T30Error, Transmitter, TransmitterConfig, TransmitterEvent,
     TransmitterOutput,
 };
+use crate::t4::EncoderConfig;
 use crate::terminal::link::{LinkConfig, LinkInput, Signal, T38Link, MODULATION_GAP};
+use crate::tiff::PAGE_WIDTH;
 use crate::udptl::Reception;
 
 /// How the terminal was set up: the negotiated T.38 session and what the transmitter sends.
@@ -68,8 +70,11 @@ pub struct SendingTerminal {
     offset: usize,
     /// The transmitter's request that waits for a page the caller has not handed over yet.
     waiting: Option<(u32, PageUse)>,
-    /// How pages are coded since the last negotiation: a page coded otherwise is not sent.
-    coding: Option<(Coding, bool)>,
+    /// How pages are coded since the last negotiation: a page coded otherwise is not sent. Keyed on
+    /// the whole encoder configuration, not the coding alone: without ECM the minimum scan line
+    /// time and the rate set each line's fill (T.4 §4.1.3), so a new DCS that changes either needs
+    /// the page coded again.
+    coding: Option<EncoderConfig>,
     /// The other terminal's last V.21 signal: our high-speed signal starts 75 ms after it at the
     /// earliest (T.30 §5.3.2.3).
     heard_at: Option<Millis>,
@@ -295,9 +300,9 @@ impl SendingTerminal {
         self.events.push_back(SendingEvent::Session(event));
     }
 
-    /// A page coded for an earlier negotiation is no use after one that changed the coding.
+    /// A page coded for an earlier negotiation is no use after one that changed how it is coded.
     fn renegotiated(&mut self, negotiated: &Negotiated) {
-        let coding = Some((negotiated.coding, negotiated.fine));
+        let coding = Some(EncoderConfig::for_negotiation(negotiated, PAGE_WIDTH));
         if self.coding != coding {
             self.coding = coding;
             self.page_number = None;
@@ -337,7 +342,7 @@ mod tests {
     use crate::ifp::{DataRate, FieldType, IfpPacket, Indicator, MessageType, Syntax};
     use crate::t30::capabilities::{bits, CapabilitiesBuilder, ModemCapability};
     use crate::t30::session::{frame_octets_with_x, FailReason, T1, T4};
-    use crate::t30::{FcdFrame, Fcf};
+    use crate::t30::{Coding, FcdFrame, Fcf};
     use crate::udptl::UdptlPacket;
     use crate::{HdlcAssembler, HdlcEvent};
 
@@ -369,13 +374,19 @@ mod tests {
     }
 
     fn dis_fif_with(ecm: bool, t6: bool) -> Vec<u8> {
+        dis_fif_scan(ecm, t6, 0b111)
+    }
+
+    /// A DIS with DIS bits 21 to 23, the minimum scan line time, as `scan` (T.30 Table 2: `111` is
+    /// 0 ms, `001` 40 ms).
+    fn dis_fif_scan(ecm: bool, t6: bool, scan: u8) -> Vec<u8> {
         let mut dis = CapabilitiesBuilder::new();
         dis.modem_capability(ModemCapability::V27terV29AndV17);
         let _ = dis.set(bits::RECEIVER, true);
         let _ = dis.set(bits::FINE, true);
         let _ = dis.set(bits::TWO_DIMENSIONAL, true);
         let _ = dis.set_field(bits::RECORDING_LENGTH, 2, 0b01);
-        let _ = dis.set_field(bits::MINIMUM_SCAN_LINE_TIME, 3, 0b111);
+        let _ = dis.set_field(bits::MINIMUM_SCAN_LINE_TIME, 3, scan);
         let _ = dis.set(bits::ECM, ecm);
         let _ = dis.set(bits::T6, t6);
         let mut fif = Vec::new();
@@ -752,6 +763,52 @@ mod tests {
                 pages: 1
             }))
         );
+    }
+
+    /// Times PageWanted(1) was asked, after a non-ECM page answered PIN and a new DIS `dis`.
+    fn non_ecm_page_wanted_after_pin(dis: &[u8]) -> usize {
+        let mut call = called(false);
+        call.run(12_000);
+        call.answer(&[(Fcf::Cfr, &[])]);
+        call.run(15_000);
+        let page: Vec<u8> = (0..300).map(|octet: u32| (octet * 3) as u8).collect();
+        assert!(call.terminal.supply_page(1, &page, call.now));
+        call.run(25_000);
+        assert_eq!(call.fcfs().last(), Some(&Fcf::Eop));
+        call.answer(&[(Fcf::Pin, &[])]);
+        call.run(28_000);
+        call.answer(&[(Fcf::Csi, &[0x20; 20]), (Fcf::Dis, dis)]);
+        call.run(36_000);
+        call.answer(&[(Fcf::Cfr, &[])]);
+        call.run(39_000);
+        call.events
+            .iter()
+            .filter(|event| **event == SendingEvent::PageWanted(1))
+            .count()
+    }
+
+    #[test]
+    fn a_new_dis_that_changes_only_the_scan_line_time_asks_for_a_page_without_ecm_again() {
+        // Same coding and resolution, but 40 ms lines now: the page held carries the fill of 0 ms
+        // lines (T.4 §4.1.3), so it is coded again.
+        assert_eq!(
+            non_ecm_page_wanted_after_pin(&dis_fif_scan(false, false, 0b001)),
+            2
+        );
+        // The same DIS again: the page held is still right, and goes again as it is.
+        assert_eq!(non_ecm_page_wanted_after_pin(&dis_fif(false)), 1);
+    }
+
+    #[test]
+    fn under_ecm_the_scan_line_time_does_not_change_the_page() {
+        // ECM lines carry no fill (T.4 §A.3.6.2), so the page held goes again.
+        let (call, _) = pinned_and_called_again(&dis_fif_scan(true, true, 0b001));
+        let wanted = call
+            .events
+            .iter()
+            .filter(|event| **event == SendingEvent::PageWanted(1))
+            .count();
+        assert_eq!(wanted, 1);
     }
 
     #[test]
