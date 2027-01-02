@@ -1278,6 +1278,19 @@ fn dtmf_next_step(sequence: &mut DtmfSequence, ticks: &mut u32) -> DtmfStep {
     sequence.next_step()
 }
 
+/// The first playback id of the range the engine keeps for tones it plays for its own reasons (a
+/// fax sender's CNG), not for a controller's `play_media`. `play_media` ids stay below it. An
+/// engine tone is never reported ([`Event::PlayFinished`]: no controller holds its id), no
+/// call-wide stop or `end_play` ends it (only its own id, or the pipeline's end),
+/// and the controller's playback verbs cannot address it.
+pub const ENGINE_PLAY_IDS: u64 = 1 << 63;
+
+/// Whether `play_id` is one of the engine's own tones ([`ENGINE_PLAY_IDS`]).
+#[must_use]
+pub const fn is_engine_play(play_id: u64) -> bool {
+    play_id >= ENGINE_PLAY_IDS
+}
+
 /// A URL fetch that has not been handed to the actor yet.
 pub const FETCH_PENDING: u8 = 0;
 /// A URL fetch whose start has been sent to the actor.
@@ -4119,20 +4132,24 @@ impl MediaCall {
     /// prompt in flight is reported as `PlayFinished{Stopped}` on `events` — an explicit stop is a
     /// valid end of the playout, so a controller awaiting the prompt resolves (not completed) rather
     /// than hanging.
+    ///
+    /// The engine's own tone ([`is_engine_play`]) is not the controller's to stop and keeps playing.
     pub fn stop_play(&mut self, events: &mut Vec<Event>) {
-        self.end_all_plays(PlayEndReason::Stopped, events);
+        self.end_all_plays(PlayEndReason::Stopped, true, events);
     }
 
-    /// End every playback as [`Self::stop_play`] does, reporting `reason`.
+    /// End every playback as [`Self::stop_play`] does, reporting `reason`; the engine's own tone
+    /// keeps playing here too.
     pub fn end_play(&mut self, reason: PlayEndReason, events: &mut Vec<Event>) {
-        self.end_all_plays(reason, events);
+        self.end_all_plays(reason, true, events);
     }
 
     /// Report every in-flight `play_media` prompt as ended by the leg's teardown
-    /// (`PlayFinished{Error}`), draining the injections. Called when the actor exits (leg torn down /
-    /// mailbox closed) so a controller awaiting a prompt that will never finish is released.
+    /// (`PlayFinished{Error}`), draining the injections, the engine's own tone too. Called when the
+    /// actor exits (leg torn down / mailbox closed) so a controller awaiting a prompt that will
+    /// never finish is released.
     pub fn finish_pending_plays(&mut self, events: &mut Vec<Event>) {
-        self.end_all_plays(PlayEndReason::Error, events);
+        self.end_all_plays(PlayEndReason::Error, false, events);
     }
 
     /// Take (stop) every injection **and every overlay** on both directions, emitting a
@@ -4140,12 +4157,23 @@ impl MediaCall {
     /// [`Self::stop_play`] and [`Self::finish_pending_plays`], so a call-wide stop and a teardown
     /// both release a controller awaiting any of them — an overlay left unreported would hang an
     /// await exactly as an unreported prompt would.
-    fn end_all_plays(&mut self, reason: PlayEndReason, events: &mut Vec<Event>) {
+    ///
+    /// `spare_engine` keeps an engine tone ([`is_engine_play`]) playing: it is the superseding
+    /// injection only, never an overlay.
+    fn end_all_plays(
+        &mut self,
+        reason: PlayEndReason,
+        spare_engine: bool,
+        events: &mut Vec<Event>,
+    ) {
         let mut ended: Vec<FinishedPlay> = Vec::new();
         for toward_a in [true, false] {
             let direction = self.direction_toward(toward_a);
-            if let Some(finished) = Self::take_finished_play(direction, reason) {
-                ended.push(finished);
+            let engine_tone = matches!(&direction.injection, Some(Injection::Audio(playback)) if is_engine_play(playback.play_id()));
+            if !(spare_engine && engine_tone) {
+                if let Some(finished) = Self::take_finished_play(direction, reason) {
+                    ended.push(finished);
+                }
             }
             let mut overlays = std::mem::take(&mut direction.overlay_finished);
             direction.overlay.stop_all(&mut overlays);
@@ -9822,6 +9850,63 @@ mod tests {
             expect_one_play_finished(&events),
             (7, PlayEndReason::Completed, Some(40)),
             "the prompt drains → PlayFinished{{Completed}} with its play_id and played_ms"
+        );
+    }
+
+    /// An engine tone (a fax sender's CNG) outlives the call-wide stops a controller or a fax arm
+    /// sends, and ends only by its own id or with the pipeline.
+    #[test]
+    fn an_engine_tone_survives_call_wide_stops_and_ends_by_its_own_id() {
+        use siphon_rtp_media::tone::{ToneRepeat, ToneSegment};
+        let tone = || {
+            PlayRequest::Tone(
+                ToneSpec::new(
+                    &[ToneSegment::single(1100, 500), ToneSegment::silence(3000)],
+                    ToneRepeat::Forever,
+                )
+                .unwrap(),
+            )
+        };
+        let engine = ENGINE_PLAY_IDS + 1;
+        let mut call = ulaw_alaw_call();
+        let mut events = Vec::new();
+        call.start_play_audio(
+            true,
+            tone(),
+            Gain::from_decibels(0),
+            None,
+            engine,
+            &mut events,
+        )
+        .unwrap();
+        call.stop_play(&mut events);
+        call.end_play(PlayEndReason::Fax, &mut events);
+        assert!(call.has_injection(), "the call-wide stops spare it");
+        assert!(events.is_empty(), "{events:?}");
+        assert!(
+            !call.stop_play_id(ENGINE_PLAY_IDS + 2, &mut events),
+            "another arm's id"
+        );
+        assert!(call.has_injection());
+        assert!(call.stop_play_id(engine, &mut events));
+        assert!(!call.has_injection());
+        assert_eq!(expect_one_play_finished(&events).0, engine);
+        // And the pipeline's end takes it with everything else.
+        call.start_play_audio(
+            true,
+            tone(),
+            Gain::from_decibels(0),
+            None,
+            engine,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        call.finish_pending_plays(&mut events);
+        assert!(!call.has_injection());
+        assert_eq!(
+            expect_one_play_finished(&events),
+            (engine, PlayEndReason::Error, Some(0))
         );
     }
 

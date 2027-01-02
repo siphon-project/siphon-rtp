@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
+use siphon_rtp_codec::g711::ulaw_to_linear;
 use siphon_rtp_fax::t30::{Coding, PageQuality, ReceiverConfig, ReceiverEvent};
 use siphon_rtp_fax::t4::PageDecoder;
 use siphon_rtp_fax::terminal::{LinkConfig, PageData, ReceivingConfig, ReceivingTerminal};
@@ -49,6 +50,103 @@ impl Rig {
         std::fs::write(&path, source_document(&source_rows())).unwrap();
         path
     }
+}
+
+/// One 20 ms PCMU frame the engine sent on the audio leg: its RTP timestamp (RFC 3550 §5.1, the
+/// 8 kHz sample clock) and whether it carries CNG's tone.
+struct AudioFrame {
+    timestamp: u32,
+    tone: bool,
+}
+
+/// The power of `frequency` in `samples` at 8 kHz (the Goertzel recurrence).
+fn goertzel_power(samples: &[f64], frequency: f64) -> f64 {
+    let coefficient = 2.0 * (2.0 * std::f64::consts::PI * frequency / 8000.0).cos();
+    let (mut previous, mut before) = (0.0, 0.0);
+    for &sample in samples {
+        let current = sample + coefficient * previous - before;
+        before = previous;
+        previous = current;
+    }
+    previous * previous + before * before - coefficient * previous * before
+}
+
+/// A PCMU frame out of an RTP packet, or `None` for anything else (RTCP, comfort noise).
+fn audio_frame(packet: &[u8]) -> Option<AudioFrame> {
+    if packet.len() < 12 || packet[0] >> 6 != 2 || packet[1] & 0x7f != 0 {
+        return None;
+    }
+    let mut offset = 12 + usize::from(packet[0] & 0x0f) * 4;
+    if packet[0] & 0x10 != 0 {
+        let words = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+        offset += 4 + usize::from(words) * 4;
+    }
+    let samples: Vec<f64> = packet[offset..]
+        .iter()
+        .map(|&octet| f64::from(ulaw_to_linear(octet)))
+        .collect();
+    let energy: f64 = samples.iter().map(|sample| sample * sample).sum();
+    // A whole frame of one sinusoid puts all its energy in its own bin: 1100 Hz is bin 22 of a
+    // 160-sample frame, so nearly all of a CNG frame's energy is there (T.30 §4.2: 1100 Hz ± 38 Hz).
+    let loud = energy / samples.len() as f64 > 100.0 * 100.0;
+    let share = goertzel_power(&samples, 1100.0) / (energy * samples.len() as f64 / 2.0);
+    Some(AudioFrame {
+        timestamp: u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
+        tone: loud && share > 0.8,
+    })
+}
+
+/// Every PCMU frame that reaches `socket` in the next `for_ms`.
+async fn audio_frames(socket: &UdpSocket, for_ms: u64) -> Vec<AudioFrame> {
+    let deadline = Instant::now() + Duration::from_millis(for_ms);
+    let mut frames = Vec::new();
+    let mut buffer = vec![0u8; 2048];
+    while let Ok(arrived) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buffer)).await {
+        let (length, _) = arrived.unwrap();
+        frames.extend(audio_frame(&buffer[..length]));
+    }
+    frames
+}
+
+/// The tone bursts in `frames`, as (first sample, one past the last) on the RTP clock, relative to
+/// the first frame.
+fn tone_bursts(frames: &[AudioFrame]) -> Vec<(u32, u32)> {
+    let Some(first) = frames.first() else {
+        return Vec::new();
+    };
+    let mut tones: Vec<u32> = frames
+        .iter()
+        .filter(|frame| frame.tone)
+        .map(|frame| frame.timestamp.wrapping_sub(first.timestamp))
+        .collect();
+    tones.sort_unstable();
+    let mut bursts: Vec<(u32, u32)> = Vec::new();
+    for start in tones {
+        match bursts.last_mut() {
+            Some((_, end)) if *end == start => *end = start + 160,
+            _ => bursts.push((start, start + 160)),
+        }
+    }
+    bursts
+}
+
+/// The call's events that are waiting now, after a moment for the last to arrive.
+async fn waiting_events(rig: &mut Rig) -> Vec<Event> {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut events = Vec::new();
+    while let Ok(event) = rig.events.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+fn assert_no_play_finished(events: &[Event]) {
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::PlayFinished { .. })),
+        "CNG is the engine's own: no play_finished for it, got {events:?}"
+    );
 }
 
 fn fax_send(path: &Path) -> Command {
@@ -483,6 +581,14 @@ async fn an_engine_originated_call_sends_once_answered() {
         .await;
     assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
     let fax_id = rig.arm_send(&path).await;
+    // The engine called, so it is the one that sends CNG, toward the callee.
+    assert!(
+        audio_frames(&callee, 1000)
+            .await
+            .iter()
+            .any(|frame| frame.tone),
+        "CNG toward the callee"
+    );
     // The callee's gateway re-offers T.38, delivered as `answer_local`.
     let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let switched = rig.answer_local(t38_sdp(far.local_addr().unwrap())).await;
@@ -505,4 +611,133 @@ async fn an_engine_originated_call_sends_once_answered() {
             other => panic!("expected completion, got {other:?}"),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_armed_send_calls_with_cng_until_the_switch() {
+    let mut rig = Rig::new("send-cng").await;
+    let audio = rig.answered_call().await;
+    let path = rig.document("out.tif");
+    let _fax_id = rig.arm_send(&path).await;
+    // T.30 §4.2: 1100 Hz, on 0.5 s, off 3 s, timing ± 15 %. Measured on the RTP clock (8 samples a
+    // millisecond), so the test does not depend on when the packets happen to arrive.
+    let frames = audio_frames(&audio, 4400).await;
+    let bursts = tone_bursts(&frames);
+    assert!(bursts.len() >= 2, "two CNG bursts in 4.4 s: {bursts:?}");
+    let (first_start, first_end) = bursts[0];
+    assert!(
+        (425 * 8..=575 * 8).contains(&(first_end - first_start)),
+        "on 0.5 s: {bursts:?}"
+    );
+    assert!(
+        (2550 * 8..=3450 * 8).contains(&(bursts[1].0 - first_end)),
+        "off 3 s: {bursts:?}"
+    );
+    // The gateway hears CNG and re-offers T.38: the audio stops, and no prompt is reported ended.
+    let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let switched = rig.answer_local(t38_sdp(far.local_addr().unwrap())).await;
+    let _ = image_answer(&switched);
+    let events = waiting_events(&mut rig).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::FaxTransportChanged { .. })),
+        "{events:?}"
+    );
+    assert_no_play_finished(&events);
+    let _ = audio_frames(&audio, 200).await;
+    assert!(
+        audio_frames(&audio, 1000).await.is_empty(),
+        "nothing more on the audio leg once the call is on T.38"
+    );
+    let deleted = rig
+        .send(Command::Delete {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+            to_tag: None,
+        })
+        .await;
+    assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
+    assert_no_play_finished(&waiting_events(&mut rig).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_before_the_switch_ends_the_cng() {
+    let mut rig = Rig::new("send-cng-stop").await;
+    let audio = rig.answered_call().await;
+    let path = rig.document("out.tif");
+    let fax_id = rig.arm_send(&path).await;
+    assert!(
+        audio_frames(&audio, 300)
+            .await
+            .iter()
+            .any(|frame| frame.tone),
+        "CNG starts with the arm"
+    );
+    let stopped = rig
+        .send(Command::FaxStop {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+            fax_id,
+        })
+        .await;
+    assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+    let events = waiting_events(&mut rig).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::FaxFailed { .. })),
+        "{events:?}"
+    );
+    assert_no_play_finished(&events);
+    let _ = audio_frames(&audio, 200).await;
+    // Longer than a whole cadence: a CNG still running would sound again within 3.5 s.
+    let after = audio_frames(&audio, 3800).await;
+    assert!(
+        !after.iter().any(|frame| frame.tone),
+        "no CNG once the fax is stopped"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_playback_verbs_cannot_reach_the_cng() {
+    let mut rig = Rig::new("send-cng-verbs").await;
+    let audio = rig.answered_call().await;
+    let path = rig.document("out.tif");
+    let _fax_id = rig.arm_send(&path).await;
+    for command in [
+        Command::StopMedia {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+            play_id: None,
+        },
+        Command::StopMedia {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+            play_id: Some(u64::MAX),
+        },
+        Command::SetPlayGain {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+            play_id: u64::MAX,
+            gain_decibels: -60,
+            to_tag: None,
+        },
+    ] {
+        let refused = rig.send(command).await;
+        assert!(
+            matches!(&refused, CmdResult::Error { reason } if reason.contains(": fax-active:")),
+            "{refused:?}"
+        );
+    }
+    // Still calling: the next burst comes within a cadence.
+    let _ = audio_frames(&audio, 700).await;
+    assert!(
+        audio_frames(&audio, 3600)
+            .await
+            .iter()
+            .any(|frame| frame.tone),
+        "CNG keeps going"
+    );
+    assert_no_play_finished(&waiting_events(&mut rig).await);
 }
