@@ -8,7 +8,7 @@
 //! - [`udptl`]: the UDPTL transport of T.38 clause 9.1 and Annex A, with redundancy recovery both ways;
 //! - [`hdlc`]: reassembly of T.30 HDLC frames from the IFP data fields that carry them;
 //! - [`t30`]: the T.30 frames themselves: signals, the DIS/DCS capability field, identifications and
-//!   the error correction mode frames, and the called terminal's procedure;
+//!   the error correction mode frames, the called terminal's procedure and the sending one;
 //! - [`terminal`]: that procedure bound to a T.38 session: UDPTL datagrams in and out.
 //!
 //! All of them parse untrusted bytes off the network: decoding never panics, validates what it hands
