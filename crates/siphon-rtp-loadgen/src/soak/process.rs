@@ -52,6 +52,8 @@ pub struct Registries {
     pub dtls_sessions: usize,
     /// DTLS legs holding a data-channel plan.
     pub dtls_floor_channels: usize,
+    /// DTLS pipeline legs holding a per-reason drop breakdown.
+    pub dtls_drop_breakdowns: usize,
 }
 
 impl Registries {
@@ -79,6 +81,7 @@ impl Registries {
             srtp_ice_paths: bridge.ice_path_count(),
             dtls_sessions: dtls.session_count(),
             dtls_floor_channels: dtls.floor_channel_count(),
+            dtls_drop_breakdowns: dtls.drop_breakdown_count(),
         }
     }
 
@@ -102,6 +105,7 @@ impl Registries {
             ("srtp_ice_paths", self.srtp_ice_paths),
             ("dtls_sessions", self.dtls_sessions),
             ("dtls_floor_channels", self.dtls_floor_channels),
+            ("dtls_drop_breakdowns", self.dtls_drop_breakdowns),
         ]
     }
 
@@ -136,6 +140,7 @@ impl Registries {
             &mut peak.srtp_ice_paths,
             &mut peak.dtls_sessions,
             &mut peak.dtls_floor_channels,
+            &mut peak.dtls_drop_breakdowns,
         ];
         for (index, field) in fields.into_iter().enumerate() {
             *field = mine[index].1.max(theirs[index].1);
@@ -349,6 +354,7 @@ mod tests {
             srtp_ice_paths: 1,
             dtls_sessions: 1,
             dtls_floor_channels: 1,
+            dtls_drop_breakdowns: 1,
         };
         assert_eq!(all.non_empty().len(), all.entries().len());
     }
@@ -451,6 +457,7 @@ mod tests {
             srtp_ice_paths: 1,
             dtls_sessions: 1,
             dtls_floor_channels: 1,
+            dtls_drop_breakdowns: 1,
         };
         assert_eq!(Registries::default().peak_with(&all), all);
     }

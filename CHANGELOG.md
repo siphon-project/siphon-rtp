@@ -7,6 +7,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **The CDR says when a DTLS-SRTP leg dropped media before its handshake keyed it.** On a DTLS leg
+  whose media a userspace owner decodes (a transcoded or processed call, a takeover, a seat), the
+  media that arrives before the handshake completes was counted only in `packets_dropped`. It is now
+  also counted as `unkeyed` in `packets_dropped_by_reason`, so a record can tell early media lost to
+  the handshake from media refused for another reason.
+
 ### Fixed
 
 - **An SDES-SRTP caller behind a NAT that runs ICE is heard on the SDES bridge, and answered.** The
@@ -259,14 +267,6 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   equal-or-higher nomination on every leg, with no replay memory or hold-down.
   `ice_move_refusals_total` and `ice_move_probes_capped_total` count what was not followed, and
   `ice_sessions_fail_closed_total` the sessions that forgot a check.
-
-### Added
-
-- **The CDR says when a DTLS-SRTP leg dropped media before its handshake keyed it.** On a DTLS leg
-  whose media a userspace owner decodes (a transcoded or processed call, a takeover, a seat), the
-  media that arrives before the handshake completes was counted only in `packets_dropped`. It is now
-  also counted as `unkeyed` in `packets_dropped_by_reason`, so a record can tell early media lost to
-  the handshake from media refused for another reason.
 
 ## [1.15.0] — 2026-12-31
 

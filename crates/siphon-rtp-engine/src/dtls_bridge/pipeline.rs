@@ -27,6 +27,10 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         self.retire(plan.secure_endpoint);
         self.associations
             .insert(plan.secure_endpoint, Association::of(&plan));
+        // Made here, never from a datagram: a late one racing `deregister` then finds nothing to
+        // count into instead of bringing the endpoint's entry back. Kept across a re-registration,
+        // so the call's record spans every association the leg had.
+        self.drops.entry(plan.secure_endpoint).or_default();
         // A leg gated on ICE learns its destination from the selection, which a full agent reports
         // once (RFC 8445 §12) and a lite responder's watcher replays: a replacement association on
         // the same endpoint must start from the pair the displaced one was using (RFC 8445 §9.3: a

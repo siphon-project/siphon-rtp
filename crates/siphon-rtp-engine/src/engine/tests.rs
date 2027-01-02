@@ -74,6 +74,7 @@ mod dtls_both;
 mod dtls_both_hold;
 mod dtls_both_hold_latch;
 mod dtls_both_hold_rekey;
+mod dtls_prekey_drops;
 mod dtls_sdes_transcrypt;
 mod dtls_session_identity;
 mod early_ice_checks;
