@@ -10,6 +10,9 @@ calling terminal's for sending. Both are also bound to a UDPTL stream as T.38 te
 in and out, what they send paced onto the wire at the rate a modem would send it, the calling one
 asking for each page's data as it is about to go out.
 
+The page data itself is coded and decoded here too: T.4 MH and MR and T.6 MMR, rows in and out,
+with the copy quality a receiver answers a page with.
+
 Encoded with BASIC-ALIGNED PER (ITU-T X.691), as T.38 clause 7.1 specifies. Decoding borrows from
 the datagram and allocates nothing. Dependency-light (only `thiserror`). Zero C.
 

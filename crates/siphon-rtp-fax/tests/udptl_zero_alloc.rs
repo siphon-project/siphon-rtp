@@ -3,7 +3,8 @@
 //! receiver delivers slices of it, the HDLC assembler fills the one buffer it allocated up front, the
 //! T.30 parsers borrow from the frame, and the sender reuses its redundancy history buffers once they
 //! have grown to the largest IFP packet sent, and the T.38 link reuses its schedule and image buffer
-//! once they have held the largest signal. A counting global allocator proves a tight loop over
+//! once they have held the largest signal. The T.4/T.6 page decoder and encoder reuse their line
+//! and input buffers from one page to the next. A counting global allocator proves a tight loop over
 //! both paths allocates nothing after warm-up. Mirrors the dsp crate's `tone_detect_zero_alloc`.
 
 #![allow(
@@ -15,10 +16,14 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+#[path = "common/tiff.rs"]
+mod tiff;
+
 use siphon_rtp_fax::t30::{
-    FcdFrame, Fcf, Frame, ImageData, Output, PartialPageRequest, Receiver, ReceiverConfig,
+    Coding, FcdFrame, Fcf, Frame, ImageData, Output, PartialPageRequest, Receiver, ReceiverConfig,
     ReceiverEvent, Transmitter, TransmitterConfig, TransmitterOutput,
 };
+use siphon_rtp_fax::t4::{EncoderConfig, PageDecoder, PageEncoder};
 use siphon_rtp_fax::terminal::{
     LinkConfig, PageData, ReceivingConfig, ReceivingTerminal, SendingConfig, SendingEvent,
     SendingTerminal, T38Link,
@@ -570,4 +575,50 @@ fn the_sending_terminal_paces_an_ecm_block_out_without_heap_allocation() {
         allocations, 0,
         "{sent} datagrams of a partial page allocated {allocations} times"
     );
+}
+
+#[test]
+fn decoding_and_encoding_a_page_makes_no_heap_allocation() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t38/source.tif");
+    let page = tiff::strips(&std::fs::read(path).unwrap()).swap_remove(0);
+    let mut decoder = PageDecoder::new(Coding::Mmr, 1728).unwrap();
+    let mut rows: Vec<Vec<u8>> = Vec::new();
+    decoder
+        .push(&page, &mut |row| rows.push(row.to_vec()))
+        .unwrap();
+    decoder.finish(&mut |_| {}).unwrap();
+    let mut encoder = PageEncoder::new(EncoderConfig {
+        coding: Coding::Mr,
+        width: 1728,
+        one_dimensional_interval: 4,
+        minimum_line_bits: 192,
+    })
+    .unwrap();
+    let mut out = Vec::new();
+    for row in &rows {
+        encoder.encode_row(row, &mut out).unwrap();
+    }
+    encoder.finish_page(&mut out);
+    let capacity = out.capacity();
+
+    // The second page: the decoder fed in ECM-frame pieces, the encoder into the same buffer.
+    let mut lines = 0usize;
+    let decoding = allocations_in(|| {
+        decoder.reset();
+        for piece in page.chunks(256) {
+            decoder.push(piece, &mut |_| lines += 1).unwrap();
+        }
+        decoder.finish(&mut |_| lines += 1).unwrap();
+    });
+    let encoding = allocations_in(|| {
+        out.clear();
+        for row in &rows {
+            encoder.encode_row(row, &mut out).unwrap();
+        }
+        encoder.finish_page(&mut out);
+    });
+    assert_eq!(lines, rows.len());
+    assert_eq!(out.capacity(), capacity);
+    assert_eq!(decoding, 0, "page decode allocated");
+    assert_eq!(encoding, 0, "page encode allocated");
 }

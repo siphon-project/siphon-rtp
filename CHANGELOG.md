@@ -103,6 +103,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   spandsp's 1.62 (both within T.30's ± 10%) and the CTC rate differs as before. Wireshark's T.38
   dissector reads every datagram it sends, and against our receiving terminal the document
   arrives through datagram loss, with and without UDPTL redundancy.
+- **`siphon-rtp-fax`: T.4 and T.6 page coding.** `PageDecoder` turns MH and MR (T.4) and MMR (T.6)
+  page data into rows as it arrives, in any pieces, and `PageEncoder` codes rows back into any of
+  the three, with K = 2 or 4 for MR, fill to the receiver's minimum scan line time without ECM,
+  and RTC or EOFB. Without ECM a line that does not decode is counted bad, the row above stands in
+  for it and decoding picks up at the next EOL (in MR, lines coded against it are bad too until the
+  next 1D line); `copy_quality` turns the counts into MCF, RTP or RTN, with the thresholds and
+  their reasoning next to it. Under ECM a coding error fails the page. Checked against independent
+  coders of the same two pages: libtiff's MMR and spandsp's MR, MMR and MH all decode to the rows
+  Pillow reads from libtiff's file, and the encoder codes those rows as each of them did, bit for
+  bit apart from fill (spandsp's MR page with no fill due, fill and all). A damaged line costs
+  that line alone. Fuzzed, including a differential check that whatever rows the decoder hands
+  out the encoder codes back to the same rows, and no allocation per page once warm.
 
 ### Fixed
 
