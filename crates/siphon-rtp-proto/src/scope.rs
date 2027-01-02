@@ -250,6 +250,7 @@ impl Event {
             | Event::CallSummary { call_id, .. }
             | Event::WsTeeStarted { call_id, .. }
             | Event::BeepDetected { call_id, .. }
+            | Event::FaxDetected { call_id, .. }
             | Event::FaxTransportChanged { call_id, .. }
             | Event::FaxPage { call_id, .. }
             | Event::FaxCompleted { call_id, .. }

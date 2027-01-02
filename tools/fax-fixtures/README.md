@@ -60,3 +60,21 @@ These run outside the container, on any machine with Pillow and ImageMagick 7.
 | `raster_digest.py source.tif OUT` | `source-rows.txt`: Pillow's digest of every row of `source.tif`, the rows the T.4/T.6 tests decode to. |
 | `tiff_variants.sh OUT` | `tests/fixtures/tiff/`: rows 1700 to 2199 of the first page written by libtiff (via ImageMagick and Pillow) as MH big-endian at 204 x 98, MMR `FillOrder` 2 in cm, and MR. The TIFF reader's third-party inputs. |
 | `check_written.py written.tif source.tif` | Checks the file our TIFF writer wrote (`tests/fixtures/tiff/written.tif`): one strip per page, Pillow and ImageMagick decode the same rows, the clean pages are the source's, and the repaired page differs only in rows that repeat the row above. Run it whenever the test writes the file again (`SIPHON_RTP_FAX_WRITE_FIXTURES=1`). |
+
+## Connect tones
+
+`run_tones.sh` writes spandsp's modem connect tones into `crates/siphon-rtp-dsp/tests/vectors/fax-tones`
+for the fax tone detector's tests (`tests/fax_tone_vectors.rs`):
+
+```sh
+tools/fax-fixtures/run_tones.sh            # regenerates the committed vectors
+tools/fax-fixtures/run_tones.sh /elsewhere # or into another directory
+```
+
+Each file is raw 8 kHz signed 16-bit little-endian PCM: 200 ms of silence, then the tone as
+`modem_connect_tones_tx` generates it (`connect_tones.c`). `cng` holds two cadences of CNG (T.30
+§4.2), `ced` the CED of T.30 §4.1.1, and `ans-pr`, `ansam` and `ansam-pr` the V.25 and V.8 answer
+tones with phase reversals and amplitude modulation. spandsp writes the 200 ms of silence T.30
+§4.1.1 asks for before an answer tone into the file too, so those tones start at 400 ms.
+`manifest.json` records the spandsp version, where spandsp's own connect-tone detector hears each
+tone (a run fails if it does not), and the SHA-256 of each file.

@@ -203,6 +203,7 @@ impl Direction {
         // pre-silence/hold so a `block`ed egress does not blind the detector. It reads the frame and
         // never modifies it, so nothing downstream changes when a leg is armed.
         self.detect_record_tone(&decoded[..samples], leg_meta, events);
+        self.detect_fax_tone(&decoded[..samples], leg_meta, events);
         let decoded = &decoded[..samples];
         // Fork sinks: SIPREC / monitor subscribers re-encoding toward their SRS, and the decoded
         // recordings (`start_recording`, `record_call`). Fed the raw decoded audio (pre-silence,

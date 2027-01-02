@@ -743,6 +743,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 reason: format!("offer: {reason}"),
             };
         }
+        if let Some(refusal) = super::fax_control::fax_detection_refusal("offer", profile, false) {
+            return refusal;
+        }
         if let Some(refusal) = self.replace_offered_call(client, &call_id).await {
             return refusal;
         }

@@ -59,6 +59,7 @@ mod capture;
 mod carry;
 mod direction_gate;
 mod dtls_keys;
+mod fax_detect;
 mod heard;
 mod ingress_clock;
 mod join;
@@ -872,6 +873,8 @@ pub struct Direction {
     /// **Taken (set to `None`) the moment it fires**: that is the once-per-leg latch, and it frees the
     /// STFT state for the rest of the call. Preallocated ⇒ its per-frame `process` allocates nothing.
     beep_detector: Option<RecordToneDetector>,
+    /// Fax tone detection over the same decoded ingress, once armed ([`fax_detect`]).
+    fax_detection: Option<fax_detect::FaxDetection>,
     egress_sequence: u16,
     /// How many times `egress_sequence` has wrapped (RFC 3550 §6.4.1), so a stream handed to a bridge
     /// and back keeps the receiver's cycle count.
@@ -1799,6 +1802,7 @@ impl Direction {
             echo_canceller,
             echo_reference,
             beep_detector,
+            fax_detection: None,
             egress_sequence: 0,
             egress_cycles: 0,
             egress_timestamp: 0,
@@ -1898,6 +1902,7 @@ impl Direction {
             echo_canceller: None,
             echo_reference: None,
             beep_detector: None,
+            fax_detection: None,
             egress_sequence: 0,
             egress_cycles: 0,
             egress_timestamp: 0,
@@ -3082,6 +3087,7 @@ impl Direction {
         // must not silently stop the detector.
         let mut decoded = std::mem::take(&mut self.decode_scratch);
         self.detect_record_tone(&decoded[..samples], leg_meta, events);
+        self.detect_fax_tone(&decoded[..samples], leg_meta, events);
         egress.emit_pcm(&decoded[..samples], parsed.marker, out);
         std::mem::swap(&mut self.decode_scratch, &mut decoded);
         admitted
@@ -4476,6 +4482,9 @@ pub enum MediaControl {
     SetEgressGates { toward_a: bool, toward_b: bool },
     /// Echo each party's ingress audio back to itself (`true`) or resume normal forwarding (`false`).
     Echo(bool),
+    /// Watch the caller's decoded audio for fax tones (`ProfileFlags::fax_detection`), carrying the
+    /// call's SIP `Call-ID` for the events.
+    ArmFaxDetection { sip_call_id: Option<String> },
     /// Block (`blocked = true`) or resume (`false`) relaying one leg's RFC 4733 telephone-events
     /// (`block DTMF`). `source_a` selects the blocked source leg (`true` ⇒ leg A). Detection still
     /// fires while blocked, so the controller sees the digit — only the peer-bound relay is dropped.

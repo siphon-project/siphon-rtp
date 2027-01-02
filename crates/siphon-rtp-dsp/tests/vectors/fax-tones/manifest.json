@@ -1,0 +1,47 @@
+{
+  "generator": "tools/fax-fixtures/connect_tones.c",
+  "spandsp": "0.0.6+dfsg-2.2",
+  "format": "raw PCM, 8000 Hz, signed 16-bit little-endian, mono",
+  "cases": [
+    {
+      "tone": "cng",
+      "samples": 57600,
+      "generated_samples": 56000,
+      "spandsp_detected": "FAX CNG",
+      "spandsp_detected_at_sample": 4960,
+      "sha256": "3730c39349cdcda877e9518d46460781da33bb1313b19885df5724f7aa4d51b2"
+    },
+    {
+      "tone": "ced",
+      "samples": 41600,
+      "generated_samples": 22400,
+      "spandsp_detected": "ANS or FAX CED",
+      "spandsp_detected_at_sample": 7680,
+      "sha256": "1f8164ac734cfb9b10fa9826c120a35e76b25d507273e5acbf36a50527d381cc"
+    },
+    {
+      "tone": "ans-pr",
+      "samples": 41600,
+      "generated_samples": 28000,
+      "spandsp_detected": "ANS/",
+      "spandsp_detected_at_sample": 14080,
+      "sha256": "f68541d9d59e636aa039902d421189257ca789c0ec789704d84002e98af16c5e"
+    },
+    {
+      "tone": "ansam",
+      "samples": 41600,
+      "generated_samples": 40000,
+      "spandsp_detected": "ANSam",
+      "spandsp_detected_at_sample": 7680,
+      "sha256": "914b07459f3cfa123f29de27dd65b2f32f79ac0c3aefff04f23bc6523f0fcafd"
+    },
+    {
+      "tone": "ansam-pr",
+      "samples": 41600,
+      "generated_samples": 40000,
+      "spandsp_detected": "ANSam/",
+      "spandsp_detected_at_sample": 14080,
+      "sha256": "79d0ac1a1c3d03c75dca97c904dbc092e0f31a85a97bdbc2ae4182a034d410ed"
+    }
+  ]
+}

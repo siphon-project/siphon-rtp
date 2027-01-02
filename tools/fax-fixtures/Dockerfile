@@ -9,7 +9,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /fixtures
-COPY t38_session.c gen_pages.py udptl_pcap.py check_pcap.py manifest.py generate.sh ./
-RUN gcc -std=c11 -O2 -Wall -Wextra -Werror -o /usr/local/bin/t38_session t38_session.c -lspandsp -ltiff -lm
+COPY t38_session.c connect_tones.c gen_pages.py udptl_pcap.py check_pcap.py manifest.py generate.sh generate_tones.sh ./
+RUN gcc -std=c11 -O2 -Wall -Wextra -Werror -o /usr/local/bin/t38_session t38_session.c -lspandsp -ltiff -lm \
+ && gcc -std=c11 -O2 -Wall -Wextra -Werror -o /usr/local/bin/connect_tones connect_tones.c -lspandsp -ltiff -lm
 
 ENTRYPOINT ["sh", "/fixtures/generate.sh", "/out"]

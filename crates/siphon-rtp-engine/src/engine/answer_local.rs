@@ -731,6 +731,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 reason: format!("answer_local: {reason}"),
             };
         }
+        if let Some(refusal) =
+            super::fax_control::fax_detection_refusal("answer_local", profile, true)
+        {
+            return refusal;
+        }
         // `answer_local` terminates the call on the engine and synthesizes its audio, which is the
         // opposite of forwarding the payload untouched. There is nothing to relay a fax to.
         if profile.fax_passthrough {
@@ -1158,6 +1163,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.set_pipeline(&mut call, PipelineKind::Media);
             // Kept so `offer_far` can grow the call into a relay behind this very answer.
             call.keep_local_answer(kept_offer, kept_answer);
+        }
+        if profile.fax_detection && !self.arm_fax_detection(call_id).await {
+            self.teardown_call(call_id).await;
+            return Some(error_result(
+                "answer_local",
+                &"fax-detection: the call's pipeline did not take the detector",
+            ));
         }
         self.withhold_egress_unless_received(call_id, info.direction);
 
