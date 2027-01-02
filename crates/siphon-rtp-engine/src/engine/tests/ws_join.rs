@@ -92,6 +92,20 @@ pub(super) async fn restore_reported_joins(engine: &Engine<UdpLoopbackDatapath>)
     }
 }
 
+/// Restore ended joins until none is left. The bot's socket ending is seen by the bot first: the
+/// engine's transport task may still be closing its side, and `sweep_ended_joins` only reports a
+/// join whose task has finished, so a single sweep right after the bot closes can find nothing.
+pub(super) async fn restore_until_no_joins(engine: &Engine<UdpLoopbackDatapath>, what: &str) {
+    for _ in 0..200 {
+        restore_reported_joins(engine).await;
+        if engine.ws_join_count() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{what}: the join never ended");
+}
+
 pub(super) fn detach_command(rig: &Rig) -> Command {
     Command::DetachWsBridge {
         call_id: rig.call_id.into(),

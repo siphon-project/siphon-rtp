@@ -16,7 +16,7 @@
 
 use super::secure_hold::*;
 use super::ws_join::{
-    assert_has_tone, assert_lacks_tone, detach_command, join_command, restore_reported_joins,
+    assert_has_tone, assert_lacks_tone, detach_command, join_command, restore_until_no_joins,
     steady, TEST_BOUND,
 };
 use super::ws_join_followups::{take_x3, transcoding_rig, x3_pcm};
@@ -591,7 +591,7 @@ async fn channels_after_an_end(end: &str) {
                 bot.ended.load(std::sync::atomic::Ordering::Acquire)
             })
             .await;
-            restore_reported_joins(&rig.engine).await;
+            restore_until_no_joins(&rig.engine, end).await;
             None
         }
         "a wedged actor" => {
@@ -1184,7 +1184,7 @@ async fn a_recording_on_a_call_that_stays_on_its_actor_gets_its_channel_back_whe
                     bot.ended.load(std::sync::atomic::Ordering::Acquire)
                 })
                 .await;
-                restore_reported_joins(&rig.engine).await;
+                restore_until_no_joins(&rig.engine, end).await;
             }
             assert_eq!(rig.engine.ws_join_count(), 0, "{end}");
             assert_eq!(rig.kind(), rig.original, "{end}: still on its actor");

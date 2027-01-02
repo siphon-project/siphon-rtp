@@ -377,9 +377,18 @@ fn wall_clock_now() -> (u32, u32) {
 /// # Errors
 /// The reason string, ready to return as a `CmdResult::Error`.
 pub(crate) fn validate_sip_call_id(profile: &siphon_rtp_proto::ProfileFlags) -> Result<(), String> {
-    let Some(sip_call_id) = profile.sip_call_id.as_deref() else {
-        return Ok(());
-    };
+    profile
+        .sip_call_id
+        .as_deref()
+        .map_or(Ok(()), validate_sip_call_id_value)
+}
+
+/// [`validate_sip_call_id`] for a `sip_call_id` a verb carries outside the profile
+/// (`fax_receive`): the same bound and character set.
+///
+/// # Errors
+/// The reason string, ready to return as a `CmdResult::Error`.
+pub(crate) fn validate_sip_call_id_value(sip_call_id: &str) -> Result<(), String> {
     let max = siphon_rtp_proto::MAX_SIP_CALL_ID_LEN;
     if sip_call_id.is_empty() || sip_call_id.len() > max {
         return Err(format!(

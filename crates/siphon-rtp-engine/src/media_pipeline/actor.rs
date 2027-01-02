@@ -100,6 +100,9 @@ pub(super) async fn run_media_call<D>(
                         call.set_egress_gates(toward_a, toward_b);
                     }
                     MediaInput::Control(MediaControl::Echo(on)) => call.set_echo(on),
+                    MediaInput::Control(MediaControl::ArmFaxDetection { sip_call_id }) => {
+                        call.arm_fax_detection(sip_call_id);
+                    }
                     MediaInput::Control(MediaControl::BlockDtmf { source_a, blocked }) => {
                         call.set_dtmf_blocked(source_a, blocked);
                     }
@@ -181,6 +184,11 @@ pub(super) async fn run_media_call<D>(
                         // An explicit stop ends every prompt and overlay with `PlayFinished{Stopped}`.
                         emitted.clear();
                         call.stop_play(&mut emitted);
+                        emit_events(&mut emitted, &events, &app_events);
+                    }
+                    MediaInput::Control(MediaControl::EndPlay(reason)) => {
+                        emitted.clear();
+                        call.end_play(reason, &mut emitted);
                         emit_events(&mut emitted, &events, &app_events);
                     }
                     MediaInput::Control(MediaControl::StopPlayId { play_id, reply }) => {
@@ -348,6 +356,10 @@ fn emit_events(
     app_events: &Option<AppEventQueue>,
 ) {
     for event in emitted.drain(..) {
+        // The engine's own tone ends unreported: no controller was given its id.
+        if matches!(event, Event::PlayFinished { play_id, .. } if super::is_engine_play(play_id)) {
+            continue;
+        }
         // An RTCP APP event may carry a floor message, so it goes to the controller's APP queue,
         // which sheds its oldest on overflow loudly, not to the lossy ordinary one.
         if matches!(event, Event::RtcpApp { .. }) {
@@ -396,5 +408,35 @@ pub(super) async fn send_counted<D: Datapath>(
             }
             Err(error) => tracing::debug!(%error, "media-pipeline send failed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play_finished(play_id: u64) -> Event {
+        Event::PlayFinished {
+            conference_id: None,
+            call_id: "call".into(),
+            from_tag: "caller".into(),
+            to_tag: None,
+            play_id,
+            reason: PlayEndReason::Error,
+            played_ms: Some(20),
+        }
+    }
+
+    #[test]
+    fn the_engine_tone_ends_unreported_and_a_controller_play_is_reported() {
+        let (sender, receiver) = flume::bounded(8);
+        let mut emitted = vec![
+            play_finished(super::super::ENGINE_PLAY_IDS + 3),
+            play_finished(7),
+        ];
+        emit_events(&mut emitted, &Some(sender), &None);
+        assert!(emitted.is_empty());
+        let delivered: Vec<Event> = receiver.drain().collect();
+        assert_eq!(delivered, [play_finished(7)]);
     }
 }

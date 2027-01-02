@@ -234,6 +234,10 @@ pub struct UdptlRegistry {
     routes: DashMap<EndpointId, flume::Sender<UdptlInput>>,
     /// Call-id → the running actor.
     calls: DashMap<String, UdptlCallHandle>,
+    /// The fax streams the engine terminates rather than relays (`fax_receive`, `fax_send`): the
+    /// same redirect stream, routed by the same endpoint lookup, so the dispatcher needs no second
+    /// registry.
+    terminals: crate::fax_terminal::FaxRegistry,
 }
 
 struct UdptlCallHandle {
@@ -246,7 +250,13 @@ impl UdptlRegistry {
     /// Whether this registry routes datagrams for `endpoint` (the dispatcher's predicate).
     #[must_use]
     pub fn owns(&self, endpoint: EndpointId) -> bool {
-        self.routes.contains_key(&endpoint)
+        self.routes.contains_key(&endpoint) || self.terminals.owns(endpoint)
+    }
+
+    /// The fax terminals ([`crate::fax_terminal`]) sharing this registry's routing.
+    #[must_use]
+    pub fn terminals(&self) -> &crate::fax_terminal::FaxRegistry {
+        &self.terminals
     }
 
     /// Whether `call_id` has a relayed fax stream.
@@ -259,6 +269,10 @@ impl UdptlRegistry {
     /// bounded mailbox is what stops a spray from growing a queue until the box dies, and late fax
     /// data is no more useful than late audio.
     pub fn dispatch(&self, packet: RxPacket) {
+        if self.terminals.owns(packet.endpoint) {
+            self.terminals.dispatch(packet);
+            return;
+        }
         if let Some(mailbox) = self.routes.get(&packet.endpoint) {
             if mailbox.try_send(UdptlInput::Packet(packet)).is_err() {
                 tracing::trace!(

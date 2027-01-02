@@ -818,6 +818,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             return result;
         }
+        // The caller of a single-leg call switching it to T.38, as `answer_local` takes it.
+        let single_leg_caller = self
+            .owned_call(client, call_id, |call| {
+                call.far.is_none() && call.from_tag == from_tag
+            })
+            .unwrap_or(false);
+        if single_leg_caller {
+            if let Some(result) = self
+                .fax_switch("re-offer", client, call_id, sdp, profile)
+                .await
+            {
+                return result;
+            }
+        }
         if let Some(refusal) = self.lite_reoffer_ice_refusal(client, call_id, from_tag, sdp) {
             return refusal;
         }

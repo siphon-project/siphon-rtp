@@ -956,6 +956,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 relayed_origins: Default::default(),
                 payload_type_map,
                 instance: super::next_call_instance(),
+                fax: None,
+                fax_t38: Default::default(),
             }),
         );
         // Register the reconstructed call under the requesting (standby) client.

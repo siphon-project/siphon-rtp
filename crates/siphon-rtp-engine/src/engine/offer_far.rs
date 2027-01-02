@@ -531,7 +531,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Stop whatever carries the call's media now (the local pipeline, or the relay a far party's
     /// answer installed), ending what rides it with a reason its controller sees, and leave the
     /// caller's endpoint dropping until the next pipeline is installed.
-    async fn stop_call_pipeline(&self, call_id: &str) {
+    pub(super) async fn stop_call_pipeline(&self, call_id: &str) {
         self.cancel_pending_fetches_for_call(call_id, PlayEndReason::Stopped);
         self.media.control(call_id, MediaControl::StopPlay);
         self.drop_subscriptions(call_id).await;

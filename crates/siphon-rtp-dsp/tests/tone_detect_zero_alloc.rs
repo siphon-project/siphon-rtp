@@ -15,7 +15,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use siphon_rtp_dsp::RecordToneDetector;
+use siphon_rtp_dsp::{FaxToneDetector, RecordToneDetector};
 
 /// A pass-through allocator that counts allocations, so a test can assert a hot loop made none.
 struct CountingAllocator;
@@ -131,4 +131,44 @@ fn an_oversized_frame_makes_no_heap_allocation_either() {
         "an oversized frame allocated {} times (must be zero)",
         after - before
     );
+}
+
+#[test]
+fn the_fax_tone_detector_makes_no_heap_allocation() {
+    // The fax tone detector is the record-tone detector with other thresholds plus a few counters:
+    // driven through CNG-length bursts and a long answer tone, so both of its reports are in the loop.
+    for (rate, frame_len) in [(8_000u32, 160usize), (16_000, 320)] {
+        let mut detector = FaxToneDetector::new(rate).expect("build");
+        let tone = |frequency: f32, frames: usize, phase: &mut f32| -> Vec<Vec<i16>> {
+            let step = 2.0 * std::f32::consts::PI * frequency / rate as f32;
+            (0..frames)
+                .map(|_| {
+                    (0..frame_len)
+                        .map(|_| {
+                            *phase += step;
+                            (8000.0 * phase.sin()) as i16
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let mut phase = 0.0f32;
+        let mut frames = tone(1100.0, 25, &mut phase);
+        frames.extend(std::iter::repeat_n(vec![0i16; frame_len], 25));
+        frames.extend(tone(2100.0, 50, &mut phase));
+        frames.extend(std::iter::repeat_n(vec![0i16; frame_len], 25));
+        for frame in &frames {
+            detector.process(frame);
+        }
+        ARMED.with(|armed| armed.set(true));
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        for _ in 0..20 {
+            for frame in &frames {
+                std::hint::black_box(detector.process(std::hint::black_box(frame)));
+            }
+        }
+        let after = ALLOCATIONS.load(Ordering::Relaxed);
+        ARMED.with(|armed| armed.set(false));
+        assert_eq!(after, before, "{rate} Hz: the fax tone detector allocated");
+    }
 }

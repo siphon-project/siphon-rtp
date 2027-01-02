@@ -55,6 +55,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             streams: Vec::new(),
             video_declined: None,
             stream_id: None,
+            fax_id: None,
+            // Armed or running, so a controller that reconnects can pick the fax up again.
+            fax: call
+                .fax
+                .as_ref()
+                .and_then(super::fax_control::FaxArm::status),
         }
     }
 
@@ -212,6 +218,10 @@ fn build_features() -> Vec<String> {
         // `offer_local`: the engine makes its own offer for a one-legged call whose INVITE carried no
         // SDP, and the caller's answer (`answer`) completes it as an `answer_local` call.
         "offer_local".to_string(),
+        // `fax_t38`: the engine is a T.38 fax terminal on a call it terminates: `fax_receive`,
+        // `fax_send` and `fax_stop`, the switch to T.38 by the peer's re-offer or by
+        // `fax_t38_offer` / `fax_t38_answer` / `fax_t38_cancel`, and `fax_detection`.
+        "fax_t38".to_string(),
         // Forwarding rooms for push-to-talk group calls: `forward_join`, `forward_leave` and
         // `forward_set_source`. A controller gates the verbs on this entry, so it is advertised only
         // where they are served.
