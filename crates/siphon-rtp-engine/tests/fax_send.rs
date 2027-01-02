@@ -810,8 +810,12 @@ async fn an_engine_originated_call_offers_t38_itself_and_calls_on_until_it_is_an
     else {
         panic!("{cancelled:?}");
     };
+    // The engine's audio again, on its own port, narrowed to the codec the call runs on and its
+    // telephone-event (RFC 3264 §8: a later offer may narrow the formats of the last).
+    let head: Vec<&str> = audio_line.split(' ').take(3).collect();
+    let narrowed = format!("{} 0 101", head.join(" "));
     assert!(
-        cancelled.lines().any(|line| line == audio_line),
+        cancelled.lines().any(|line| line == narrowed),
         "{cancelled}"
     );
 }

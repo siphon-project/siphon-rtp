@@ -674,14 +674,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(refusal) = self.local_answer_fax_detection_refusal(call_id, profile) {
             return refusal;
         }
-        let result = match self
-            .complete_local_offer(client, call_id, from_tag, to_tag.clone(), sdp, profile)
-            .await
-        {
-            Some(result) => result,
-            None => {
-                self.answer_or_complete_far(client, call_id, from_tag, to_tag, sdp, profile)
-                    .await
+        // The peer's answer to the audio a `fax_t38_cancel` offered on a single-leg call.
+        let result = if self.answers_fax_audio_offer(client, call_id, from_tag) {
+            self.fax_audio_answer(client, call_id, sdp, profile).await
+        } else {
+            match self
+                .complete_local_offer(client, call_id, from_tag, to_tag.clone(), sdp, profile)
+                .await
+            {
+                Some(result) => result,
+                None => {
+                    self.answer_or_complete_far(client, call_id, from_tag, to_tag, sdp, profile)
+                        .await
+                }
             }
         };
         // The answer to a re-offer states the caller's own direction (a hold it accepts or declines).

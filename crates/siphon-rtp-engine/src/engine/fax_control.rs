@@ -699,6 +699,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let result = async {
             // An offer of the engine's still out crossed the peer's switch, which the controller
             // answered instead: it is void, and so is its endpoint.
+            self.void_fax_audio_offer(call_id);
             if let Some(withdrawn) = self.withdraw_t38_offer(call_id) {
                 self.release_endpoint(withdrawn.id).await;
             }

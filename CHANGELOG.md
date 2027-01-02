@@ -48,6 +48,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   the RTCP of a symmetric SrtpMedia or held-DTLS party is dropped until its RTP has locked, the plain
   peer of a held or released secure party is heard on its own SSRC and then only from the learned
   port, and the DTLS offerer's plain RTCP port drops non-RTCP.
+- **`answer` takes the peer's answer to the audio offer `fax_t38_cancel` hands back.** After a peer
+  accepted the engine's T.38 offer without an image stream, its audio was at port 0, and the
+  controller had no verb for the answer to the audio re-offer: `answer` on a single-leg call was
+  refused. The engine went on sending to the old port and refused the re-enabled stream by its new
+  SSRC. Now that answer moves the call's audio in place on its own ports: the engine sends to the
+  answered address, gates and latches there afresh, and bars the transport the peer left. The cancel's
+  offer lists only the format the call runs on, with its telephone-event and comfort noise, so the
+  answer cannot pick a codec the pipeline does not decode. An SDES leg takes a new key of the
+  caller's; a DTLS leg keeps its association in place. `fax_t38_cancel` is refused `fax-not-answered`
+  while the engine's own `offer_local` is still unanswered. New refusals: `fax-audio-refused`,
+  `fax-audio-codec`, `fax-audio-transport`, `fax-audio-ice`, `fax-audio-undelivered`,
+  `fax-audio-no-offer`.
 
 ## [1.16.0] — 2027-01-02
 
