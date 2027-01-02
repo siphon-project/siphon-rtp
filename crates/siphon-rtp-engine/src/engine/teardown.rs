@@ -166,11 +166,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .as_ref()
             .map(|far| self.leg_counters(call_id, far))
             .unwrap_or_default();
-        let near_drops = Self::leg_drop_reasons(call, &call.near);
+        let near_drops = self.leg_drop_reasons(call, &call.near);
         let far_drops = call
             .far
             .as_ref()
-            .map(|far| Self::leg_drop_reasons(call, far))
+            .map(|far| self.leg_drop_reasons(call, far))
             .unwrap_or_default();
         // A lent leg is carried by the host's relay, which measured it (`join_leg`).
         let quality = if call.pipeline == PipelineKind::Lent {
@@ -511,15 +511,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         total
     }
 
-    /// Why the datagrams a leg dropped were dropped, by reason, from the breakdown the call keeps
-    /// for its takeover bridge (`Call::ws_drops`). Only the WebSocket takeover counts reasons so
-    /// far; every other leg reports none, and its `packets_dropped` stands alone as it always did.
-    fn leg_drop_reasons(call: &Call, leg: &Leg) -> Vec<(&'static str, u64)> {
+    /// Why the datagrams a leg dropped were dropped, by reason: the breakdown the call keeps for its
+    /// takeover bridge (`Call::ws_drops`) plus what the DTLS bridge counted on the leg's endpoints
+    /// (media before the handshake keyed a pipeline leg). Every other drop reports no reason, and
+    /// `packets_dropped` stands alone for it as it always did.
+    fn leg_drop_reasons(&self, call: &Call, leg: &Leg) -> Vec<(&'static str, u64)> {
         let mut total = Vec::new();
         for (endpoint, drops) in &call.ws_drops {
             if leg.endpoint_ids().any(|owned| owned == *endpoint) {
                 total = merge_drop_reasons(&total, &drops.snapshot());
             }
+        }
+        let dtls = self.bridge.dtls();
+        for endpoint in leg.endpoint_ids() {
+            total = merge_drop_reasons(&total, &dtls.drop_reasons(endpoint));
         }
         total
     }

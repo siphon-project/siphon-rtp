@@ -44,6 +44,7 @@ use crate::x3::X3Taps;
 
 mod both;
 pub(crate) mod both_hold;
+mod drops;
 mod handle;
 mod ice_probe;
 pub(crate) use ice_probe::IceProbeKey;
@@ -436,6 +437,8 @@ pub struct DtlsBridge<D: Datapath> {
     scratch: ScratchPool,
     /// One event per key that landed or leg that went away, for [`Self::wait_for_key`].
     key_signal: KeySignal,
+    /// Per pipeline endpoint, the drops counted by reason for the CDR (see `drops.rs`).
+    drops: DashMap<EndpointId, Arc<crate::ingress::DropReasons>>,
 }
 
 /// How a wait for a leg's DTLS key ended.
@@ -482,6 +485,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             floor_channels: DashMap::new(),
             scratch: ScratchPool::default(),
             key_signal: Arc::new(tokio::sync::watch::Sender::new(0)),
+            drops: DashMap::new(),
         }
     }
 
@@ -1092,6 +1096,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             self.flows.remove(&endpoint);
             self.destinations.remove(&endpoint);
             self.floor_channels.remove(&endpoint);
+            self.drops.remove(&endpoint);
             self.retire(endpoint);
         }
         announce(&self.key_signal);
@@ -3794,6 +3799,119 @@ mod tests {
             bridge.hand_over_refusal(plain.id),
             Some("no DTLS flow on the endpoint"),
             "a pipeline flow owns only the secure endpoint"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn media_before_a_pipeline_leg_is_keyed_is_counted_unkeyed_once_and_nothing_else_is() {
+        let datapath = UdpLoopbackDatapath::new();
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let bridge = DtlsBridge::new(datapath.clone());
+        let media = Arc::new(crate::media_pipeline::MediaRegistry::default());
+        bridge.register_for_pipeline(
+            hand_over_plan(&secure, &plain),
+            PipelineTarget::Call {
+                media,
+                call_id: "call".to_string(),
+                party: KeyedParty::SoleParty,
+            },
+        );
+        let packet = |source: SocketAddr, sequence: u16| RxPacket {
+            endpoint: secure.id,
+            source,
+            arrival: 0,
+            data: Bytes::from(rtp(sequence, 0x1234)),
+        };
+        let peer = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 40000));
+        let stranger = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 9), 40000));
+        let dropped = || {
+            datapath
+                .stats(secure.id)
+                .map_or(0, |stats| stats.packets_dropped)
+        };
+
+        // A stranger is refused by the source gate: dropped, but not for want of a key.
+        bridge.handle(packet(stranger, 1)).await;
+        assert_eq!(dropped(), 1);
+        assert!(
+            bridge.drop_reasons(secure.id).is_empty(),
+            "the source gate has no reason here"
+        );
+
+        // The signalled peer's media before the key: dropped and counted as unkeyed, once.
+        bridge.handle(packet(peer, 2)).await;
+        assert_eq!(dropped(), 2, "still in the datapath's total");
+        assert_eq!(bridge.drop_reasons(secure.id), vec![("unkeyed", 1)]);
+
+        // Keyed: the same peer's media goes to the owner, and the count stands.
+        if let Some(flow) = bridge.flows.get(&secure.id) {
+            if let Direction::Pipeline { keyed, .. } = &flow.direction {
+                keyed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        bridge.handle(packet(peer, 3)).await;
+        assert_eq!(bridge.drop_reasons(secure.id), vec![("unkeyed", 1)]);
+
+        // The breakdown was made with the leg, and goes with the endpoint.
+        assert_eq!(bridge.drop_breakdown_count(), 1);
+        bridge.deregister([secure.id, plain.id]);
+        assert_eq!(bridge.drop_breakdown_count(), 0);
+        assert!(bridge.drop_reasons(secure.id).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pre_key_media_racing_the_deregister_never_leaves_a_drop_breakdown_behind() {
+        let datapath = UdpLoopbackDatapath::new();
+        let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
+        let peer = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 40000));
+        for round in 0..200u16 {
+            let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+            let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+            bridge.register_for_pipeline(
+                hand_over_plan(&secure, &plain),
+                PipelineTarget::Call {
+                    media: Arc::new(crate::media_pipeline::MediaRegistry::default()),
+                    call_id: format!("call-{round}"),
+                    party: KeyedParty::SoleParty,
+                },
+            );
+            // The positive control: a drop before the deregister is counted.
+            bridge
+                .handle(RxPacket {
+                    endpoint: secure.id,
+                    source: peer,
+                    arrival: 0,
+                    data: Bytes::from(rtp(0, 0x1234)),
+                })
+                .await;
+            assert_eq!(bridge.drop_reasons(secure.id), vec![("unkeyed", 1)]);
+            // Then pre-key media on another worker while the endpoint is deregistered.
+            let flood = {
+                let bridge = Arc::clone(&bridge);
+                tokio::spawn(async move {
+                    for sequence in 1..=50u16 {
+                        bridge
+                            .handle(RxPacket {
+                                endpoint: secure.id,
+                                source: peer,
+                                arrival: 0,
+                                data: Bytes::from(rtp(sequence, 0x1234)),
+                            })
+                            .await;
+                    }
+                })
+            };
+            tokio::task::yield_now().await;
+            bridge.deregister([secure.id, plain.id]);
+            flood.await.expect("flood");
+            datapath.remove_endpoint(secure.id).await;
+            datapath.remove_endpoint(plain.id).await;
+        }
+        assert_eq!(
+            bridge.drop_breakdown_count(),
+            0,
+            "every breakdown went with its endpoint"
         );
     }
 

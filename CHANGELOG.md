@@ -7,6 +7,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **The CDR says when a DTLS-SRTP leg dropped media before its handshake keyed it.** On a DTLS leg
+  whose media a userspace owner decodes (a transcoded or processed call, a takeover, a seat), the
+  media that arrives before the handshake completes was counted only in `packets_dropped`. It is now
+  also counted as `unkeyed` in `packets_dropped_by_reason`, so a record can tell early media lost to
+  the handshake from media refused for another reason.
+
 ### Fixed
 
 - **An SDES-SRTP caller behind a NAT that runs ICE is heard on the SDES bridge, and answered.** The

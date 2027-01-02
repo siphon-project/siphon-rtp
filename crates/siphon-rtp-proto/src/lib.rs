@@ -2339,8 +2339,10 @@ pub struct LegSummary {
     pub packets_dropped: u64,
     /// `packets_dropped` by reason (`source`, `latch`, `auth`, `replay`, `not_srtp`, `unknown_mki`,
     /// `unkeyed`, `payload_type`, `mailbox_full`, `ice_pending`, `other`), for the legs whose
-    /// consumer counts why it refused a datagram (today the WebSocket takeover). Only reasons that
-    /// occurred are present; empty when none were counted, which does not mean none were dropped.
+    /// consumer counts why it refused a datagram (today the WebSocket takeover, and `unkeyed` for the
+    /// media a DTLS-SRTP leg whose media a userspace owner decodes receives before its handshake
+    /// keys it). Only reasons that occurred are present; empty when none were counted, which does
+    /// not mean none were dropped.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub packets_dropped_by_reason: std::collections::BTreeMap<String, u64>,
     /// The inbound stream's SSRC (RFC 3550), when measured.
