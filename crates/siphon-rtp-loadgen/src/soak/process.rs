@@ -87,7 +87,7 @@ impl Registries {
 
     /// Every registry as `(name, live count)`, in a stable order, for the report.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, usize); 16] {
+    pub fn entries(&self) -> [(&'static str, usize); 17] {
         [
             ("sessions", self.sessions),
             ("controllers", self.controllers),
@@ -123,7 +123,7 @@ impl Registries {
     pub fn peak_with(&self, other: &Self) -> Self {
         let (mine, theirs) = (self.entries(), other.entries());
         let mut peak = Self::default();
-        let fields: [&mut usize; 16] = [
+        let fields: [&mut usize; 17] = [
             &mut peak.sessions,
             &mut peak.controllers,
             &mut peak.conference_rooms,
