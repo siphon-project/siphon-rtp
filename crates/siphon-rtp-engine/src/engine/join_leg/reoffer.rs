@@ -36,6 +36,8 @@ pub(in crate::engine) const GATE_UNDELIVERED: &str = "join-leg-gate-undelivered"
 
 /// What [`Engine::dtls_association_refusal`] names when it refuses.
 pub(in crate::engine) struct AssociationRefusal<'a> {
+    /// The verb the refusal answers (`reoffer`, or `answer` for the answer to a later offer).
+    pub verb: &'a str,
     /// The refusal's token, the first word of the error reason.
     pub token: &'a str,
     /// The leg as the reason words it ("the lent leg").
@@ -173,6 +175,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint,
                 &info,
                 AssociationRefusal {
+                    verb: "reoffer",
                     token: DTLS_CHANGED,
                     leg: if dtls_host {
                         "the host leg"
@@ -197,16 +200,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         context: AssociationRefusal<'_>,
     ) -> Option<CmdResult> {
         let AssociationRefusal {
+            verb,
             token,
             leg,
             compare_tls_id,
             require_association,
         } = context;
-        let refuse = |reason: &str| Some(error_result("reoffer", &format!("{token}: {reason}")));
+        let refuse = |reason: &str| Some(error_result(verb, &format!("{token}: {reason}")));
         let Some((peer, role, tls_ids)) = self.dtls_bridge().association_identity(endpoint) else {
             return require_association.then(|| {
                 error_result(
-                    "reoffer",
+                    verb,
                     &format!("{token}: {leg} has no DTLS association to restate"),
                 )
             });

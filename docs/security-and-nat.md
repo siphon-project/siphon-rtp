@@ -368,7 +368,12 @@ Latch state machine, per direction:
   same order. A NATed peer still latches its real
   source on the new port, and until something latches the reply goes to the new signalled
   destination. The bar is lifted by the next latch, kept or cleared by the next move as above, and
-  removed with the endpoint. The SRTP bridge and the both-DTLS relay build a moved peer's fresh
+  removed with the endpoint. A single-leg call on the engine's own media pipeline moves its caller the
+  same way when the caller answers the audio offer `fax_t38_cancel` handed back on a new address
+  (`MediaControl::AnswerPeer`, `MediaCall::move_peer`): the reply goes to the answered address, the gate
+  is drawn around it with the posture the caller's leg was set up with (layer 2), and the latch starts
+  from `SymmetricLatch::after_move`. The answer is a signalled address, not a guess, and it is taken
+  only while that offer is out (`engine/fax_t38/audio_answer.rs`). The SRTP bridge and the both-DTLS relay build a moved peer's fresh
   reply latch the same way
   (`SymmetricLatch::superseding`), whether the move keeps the party's association or re-keys it;
   the SRTP bridge and the DTLS relays also carry a bar nothing has lifted yet into the next

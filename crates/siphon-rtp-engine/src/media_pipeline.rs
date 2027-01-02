@@ -57,6 +57,7 @@ use crate::x3::X3Taps;
 mod actor;
 mod capture;
 mod carry;
+pub use carry::{PeerAnswer, PeerMove};
 mod direction_gate;
 mod dtls_keys;
 mod fax_detect;
@@ -4489,6 +4490,8 @@ pub enum MediaControl {
     /// Whether the single-leg caller will receive media at all (`false` for a `sendonly` or
     /// `inactive` offer) — see [`MediaCall::set_peer_receives`].
     PeerReceives(bool),
+    /// A single-leg caller answered a later offer of the engine's ([`MediaCall::answer_peer`]).
+    AnswerPeer(PeerAnswer),
     /// Whether the party at each side of a two-party relay will receive media at all, each
     /// direction on its own (RFC 3264 §6.1): a hold or a direction change on one party of a joined
     /// call must not stop the other party's stream. See [`MediaCall::set_egress_gates`].

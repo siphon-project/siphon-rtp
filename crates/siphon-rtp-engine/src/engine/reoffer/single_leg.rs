@@ -53,6 +53,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             endpoint,
             &info,
             AssociationRefusal {
+                verb: "reoffer",
                 token: DTLS_CHANGED,
                 leg: "the caller's leg",
                 // The engine answers no `a=tls-id` on a single-leg call, so there is none to hold

@@ -350,7 +350,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Whether a live leg took the new keys.
-    fn rekey_single_leg(
+    pub(super) fn rekey_single_leg(
         &self,
         call_id: &str,
         (local, remote): (&CryptoAttribute, &CryptoAttribute),
@@ -418,7 +418,7 @@ pub(super) use crate::media_pipeline::is_real_address;
 impl Call {
     /// Move A's media address to the one a re-offer signals, keeping the current one as the last real
     /// one when it names a place (see [`Call::near_last_real_remote`]).
-    fn set_near_remote_rtp(&mut self, address: SocketAddr) {
+    pub(super) fn set_near_remote_rtp(&mut self, address: SocketAddr) {
         if let Some(real) = self.near.remote_rtp.filter(is_real_address) {
             self.near_last_real_remote = Some(real);
         }
