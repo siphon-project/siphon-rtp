@@ -363,6 +363,92 @@ impl X3Clock for ManualClock {
 
 pub type Tls = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
 
+/// How long a read for an expected set of PDUs may take in all. The gap between two PDUs is bounded
+/// by [`SHORT`] on its own, but that alone never ends a read on a call whose other direction keeps
+/// streaming: one missing PDU would then spin until the job is cancelled instead of failing.
+pub const READ_UNTIL_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Why a read ended before it had what it needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortBy {
+    /// The whole read ran past its deadline, while PDUs kept arriving.
+    Deadline(Duration),
+    /// Nothing arrived for [`SHORT`].
+    Silence,
+}
+
+/// What a read that ended short had read, per direction, for the failure message.
+#[derive(Debug)]
+pub struct ReadShort {
+    pub by: ShortBy,
+    pub from_target: usize,
+    pub to_target: usize,
+    pub other: usize,
+}
+
+impl ReadShort {
+    pub fn of(read: &[(u16, Vec<u8>)], by: ShortBy) -> Self {
+        let count = |direction: u16| read.iter().filter(|(read, _)| *read == direction).count();
+        let from_target = count(from_target());
+        let to_target = count(to_target());
+        Self {
+            by,
+            from_target,
+            to_target,
+            other: read.len() - from_target - to_target,
+        }
+    }
+}
+
+impl std::fmt::Display for ReadShort {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = match self.by {
+            ShortBy::Deadline(within) => format!("not all within {within:?}"),
+            ShortBy::Silence => format!("nothing for {SHORT:?}"),
+        };
+        write!(
+            formatter,
+            "the expected PDUs did not arrive ({why}): read from_target={} to_target={} other={}",
+            self.from_target, self.to_target, self.other
+        )
+    }
+}
+
+/// A stub Mediation Function's reading side: its delivery connection, what it has read, and the
+/// invariants every PDU is checked against. [`try_read_until`] is written once over it.
+pub trait PduReader {
+    type Stream: tokio::io::AsyncRead + Unpin;
+    fn stream(&mut self) -> &mut PduStream<Self::Stream>;
+    fn seen(&self) -> &[(u16, Vec<u8>)];
+    fn check(&mut self, pdu: &DecodedPdu);
+}
+
+/// Read PDUs into `reader` until `done` says what was read since the call is enough, checking every
+/// one; [`ReadShort`] with the counts when it is still not after `within`, or when nothing arrives
+/// for [`SHORT`].
+pub async fn try_read_until<R: PduReader>(
+    reader: &mut R,
+    within: Duration,
+    mut done: impl FnMut(&[(u16, Vec<u8>)]) -> bool,
+) -> Result<(), ReadShort> {
+    let start = reader.seen().len();
+    let deadline = tokio::time::Instant::now() + within;
+    while !done(&reader.seen()[start..]) {
+        let pdu = match timeout_at(deadline, reader.stream().next_within(SHORT)).await {
+            Ok(Some(pdu)) => pdu,
+            Ok(None) => return Err(ReadShort::of(&reader.seen()[start..], ShortBy::Silence)),
+            Err(_) => {
+                return Err(ReadShort::of(
+                    &reader.seen()[start..],
+                    ShortBy::Deadline(within),
+                ))
+            }
+        };
+        reader.check(&pdu);
+    }
+    Ok(())
+}
+
 /// A phone: a socket and the address it is reachable at.
 pub struct Phone {
     pub socket: UdpSocket,
@@ -403,15 +489,32 @@ impl Phone {
 /// The stub Mediation Function's end of the delivery connection: every PDU read is checked against
 /// the one interception's invariants, so a second connection, a new Correlation ID or a gap in the
 /// sequence fails the test where it happens.
-pub struct Mdf {
-    pub stream: PduStream<Tls>,
+pub struct Mdf<S = Tls> {
+    pub stream: PduStream<S>,
     /// The sequence number the next PDU must carry.
     pub next_sequence: u32,
     /// Every PDU read so far: its direction and RTP payload.
     pub seen: Vec<(u16, Vec<u8>)>,
 }
 
-impl Mdf {
+impl<S: tokio::io::AsyncRead + Unpin> PduReader for Mdf<S> {
+    type Stream = S;
+
+    fn stream(&mut self) -> &mut PduStream<S> {
+        &mut self.stream
+    }
+
+    fn seen(&self) -> &[(u16, Vec<u8>)] {
+        &self.seen
+    }
+
+    fn check(&mut self, pdu: &DecodedPdu) {
+        // The inherent one, which the tests also call directly.
+        Mdf::check(self, pdu);
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> Mdf<S> {
     pub fn check(&mut self, pdu: &DecodedPdu) {
         // A keepalive (TS 103 221-2 §5.2.7) is no part of the interception: nil CID, no sequence
         // attribute, and the connection owes one to an idle period, which a slow run can reach.
@@ -429,13 +532,22 @@ impl Mdf {
             .push((pdu.header.payload_direction, pdu.payload.clone()));
     }
 
-    /// Read PDUs until `done` says the run has what it needed, checking every one on the way.
-    pub async fn read_until(&mut self, mut done: impl FnMut(&[(u16, Vec<u8>)]) -> bool) {
-        let start = self.seen.len();
-        while !done(&self.seen[start..]) {
-            let pdu = self.stream.next().await;
-            self.check(&pdu);
+    /// Read PDUs until `done` says the run has what it needed, checking every one on the way; panics
+    /// with what was read, per direction, if it has not within [`READ_UNTIL_DEADLINE`].
+    pub async fn read_until(&mut self, done: impl FnMut(&[(u16, Vec<u8>)]) -> bool) {
+        if let Err(short) = try_read_until(self, READ_UNTIL_DEADLINE, done).await {
+            panic!("{short}");
         }
+    }
+
+    /// [`Self::read_until`] within `within`, handing back what was read when `done` is still unmet,
+    /// so a test can add what the engine knows about the missing PDUs before it fails.
+    pub async fn try_read_until(
+        &mut self,
+        within: Duration,
+        done: impl FnMut(&[(u16, Vec<u8>)]) -> bool,
+    ) -> Result<(), ReadShort> {
+        try_read_until(self, within, done).await
     }
 
     /// Read exactly `count` PDUs.

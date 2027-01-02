@@ -23,6 +23,7 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use common::dtls_caller::DtlsCaller;
 use common::x3_mdf::{
     acceptor, assert_new_streams_delivered_from_first, from_target, pki, plain_sdp, rtp_from,
     rtp_sequence, ssrc_of, to_target, Mdf, PduStream, Phone, Pki, Tls, CORRELATION_ID, SHORT,
@@ -815,102 +816,27 @@ async fn node_info_advertises_single_leg_interception_only_with_x3() {
         .any(|name| name == "x3_single_leg"));
 }
 
-/// A WebRTC-shaped caller (`UDP/TLS/RTP/SAVPF`, `actpass`) answered by the engine: the engine is the
-/// DTLS client and the caller the server. Returns the engine address, the caller's keyed leg and the
-/// caller's phone, once the real handshake completed.
-async fn dtls_caller(
-    rig: &Rig,
-    call: &str,
-) -> (
-    SocketAddr,
-    siphon_rtp_srtp::leg::SecureLeg,
-    std::sync::Arc<tokio::net::UdpSocket>,
-) {
-    use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, DtlsSession, Fingerprint};
-    let socket = std::sync::Arc::new(
-        tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind caller"),
-    );
-    let caller = socket.local_addr().expect("caller addr");
-    let certificate = DtlsCertificate::generate().expect("caller cert");
-    let fingerprint = certificate.fingerprint();
-    let hex = fingerprint
-        .bytes
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect::<Vec<_>>()
-        .join(":");
-    let (toward_engine, answered) = rig
-        .answer_local_as(
-            call,
-            FROM_TAG,
-            format!(
-                "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
-                 m=audio {port} UDP/TLS/RTP/SAVPF 0\r\na=rtpmap:0 PCMU/8000\r\n\
-                 a=rtcp-mux\r\na=sendrecv\r\na=setup:actpass\r\na=fingerprint:{hash} {hex}\r\n",
-                ip = caller.ip(),
-                port = caller.port(),
-                hash = fingerprint.hash_function,
-            ),
-            ProfileFlags::default(),
-        )
-        .await;
-    let engine_fingerprint = siphon_rtp_engine::sdp::parse(Rig::sdp_of(&answered))
-        .expect("answer")
-        .fingerprint
-        .expect("the engine's fingerprint");
-    let mut session = DtlsSession::new(
-        &certificate,
-        DtlsRole::Server,
-        Fingerprint::new(
-            engine_fingerprint.hash_function.clone(),
-            engine_fingerprint.bytes.clone(),
-        ),
-        Duration::from_millis(200),
-    )
-    .expect("caller session");
-    let mut buffer = [0u8; 2048];
-    let deadline = std::time::Instant::now() + SHORT;
-    while std::time::Instant::now() < deadline && !session.is_keyed() {
-        let now = std::time::Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        let wait = session.poll_timeout().map_or(remaining, |at| {
-            at.saturating_duration_since(now).min(remaining)
-        });
-        match timeout(wait, socket.recv_from(&mut buffer)).await {
-            Ok(Ok((length, _))) => {
-                session
-                    .handle_datagram(std::time::Instant::now(), &buffer[..length])
-                    .expect("the caller accepts the record");
-            }
-            _ => session
-                .handle_timeout(std::time::Instant::now())
-                .expect("caller timer"),
-        }
-        while let Some(record) = session.poll_transmit() {
-            socket
-                .send_to(&record, toward_engine)
-                .await
-                .expect("caller send");
-        }
-    }
-    let leg = session
-        .keying()
-        .map(|keying| keying.to_secure_leg())
-        .expect("the DTLS handshake completed");
-    (toward_engine, leg, socket)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dtls_answer_local_leg_is_delivered_as_plaintext_never_ciphertext() {
     let rig = Rig::new().await;
-    let (toward_engine, mut caller_leg, socket) = dtls_caller(&rig, "dtls").await;
+    let mut caller = DtlsCaller::answered(|sdp| async {
+        let (toward_engine, answered) = rig
+            .answer_local_as("dtls", FROM_TAG, sdp, ProfileFlags::default())
+            .await;
+        (toward_engine, Rig::sdp_of(&answered).to_string())
+    })
+    .await;
+    caller.complete_handshake().await;
     let attached = rig.attach("dtls").await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
     let mut mdf = rig.accept().await;
     let played = rig.play_tone("dtls", "425/400").await;
     assert!(matches!(played, CmdResult::Ok { .. }), "{played:?}");
+    // This leg is silent until the tone starts, so only now can the engine's first SRTP prove it
+    // keyed; no caller packet is sent before it is.
+    let mut caller_leg = caller.leg();
+    caller.await_engine_keyed(&mut caller_leg).await;
+    let (toward_engine, socket) = (caller.toward_engine, caller.socket.clone());
 
     let mut sent_plaintext = Vec::new();
     let mut heard_plaintext = Vec::new();

@@ -22,9 +22,11 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use common::dtls_caller::DtlsCaller;
 use common::x3_mdf::{
     acceptor, assert_new_streams_delivered_from_first, from_target, pki, plain_sdp, rtp_from,
-    rtp_sequence, ssrc_of, to_target, Mdf, PduStream, Phone, Pki, Tls, CORRELATION_ID, SHORT,
+    rtp_sequence, ssrc_of, to_target, Mdf, PduStream, Phone, Pki, Tls, CORRELATION_ID,
+    READ_UNTIL_DEADLINE, SHORT,
 };
 use futures_util::{SinkExt, StreamExt};
 use siphon_rtp_datapath::Datapath as _;
@@ -493,8 +495,19 @@ async fn a_secure_ws_takeover_call_is_delivered_as_plaintext_never_ciphertext() 
     assert_heard_was_delivered(&heard_plaintext, &payloads(&mdf, to_target()));
 }
 
-/// A WebRTC-shaped caller (`UDP/TLS/RTP/SAVPF`) answered by the engine into the bot's WebSocket, once
-/// the real DTLS handshake completed.
+/// A [`DtlsCaller`] answered by the engine into the bot's WebSocket.
+async fn dtls_answered(rig: &Rig, call: &str, bot: &Bot) -> DtlsCaller {
+    DtlsCaller::answered(|sdp| async move {
+        let (toward_engine, answered) =
+            rig.answer_local_as(call, sdp, profile_for(Some(bot))).await;
+        (toward_engine, Rig::sdp_of(&answered).to_string())
+    })
+    .await
+}
+
+/// A [`DtlsCaller`] through the whole handshake, returned once the engine is proven keyed (the
+/// takeover leg sends its downlink from the moment it holds a key), so no packet it sends next can
+/// be dropped as sent before the key.
 async fn dtls_caller(
     rig: &Rig,
     call: &str,
@@ -504,84 +517,51 @@ async fn dtls_caller(
     siphon_rtp_srtp::leg::SecureLeg,
     std::sync::Arc<tokio::net::UdpSocket>,
 ) {
-    use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, DtlsSession, Fingerprint};
-    let socket = std::sync::Arc::new(
-        tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind caller"),
-    );
-    let caller = socket.local_addr().expect("caller addr");
-    let certificate = DtlsCertificate::generate().expect("caller cert");
-    let fingerprint = certificate.fingerprint();
-    let hex = fingerprint
-        .bytes
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect::<Vec<_>>()
-        .join(":");
-    let (toward_engine, answered) = rig
-        .answer_local_as(
-            call,
-            format!(
-                "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
-                 m=audio {port} UDP/TLS/RTP/SAVPF 0\r\na=rtpmap:0 PCMU/8000\r\n\
-                 a=rtcp-mux\r\na=sendrecv\r\na=setup:actpass\r\na=fingerprint:{hash} {hex}\r\n",
-                ip = caller.ip(),
-                port = caller.port(),
-                hash = fingerprint.hash_function,
-            ),
-            profile_for(Some(bot)),
-        )
-        .await;
-    let engine_fingerprint = siphon_rtp_engine::sdp::parse(Rig::sdp_of(&answered))
-        .expect("answer")
-        .fingerprint
-        .expect("the engine's fingerprint");
-    let mut session = DtlsSession::new(
-        &certificate,
-        DtlsRole::Server,
-        Fingerprint::new(
-            engine_fingerprint.hash_function.clone(),
-            engine_fingerprint.bytes.clone(),
-        ),
-        Duration::from_millis(200),
-    )
-    .expect("caller session");
-    let mut buffer = [0u8; 2048];
-    let deadline = std::time::Instant::now() + SHORT;
-    while std::time::Instant::now() < deadline && !session.is_keyed() {
-        let now = std::time::Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        let wait = session.poll_timeout().map_or(remaining, |at| {
-            at.saturating_duration_since(now).min(remaining)
-        });
-        match timeout(wait, socket.recv_from(&mut buffer)).await {
-            Ok(Ok((length, _))) => {
-                session
-                    .handle_datagram(std::time::Instant::now(), &buffer[..length])
-                    .expect("the caller accepts the record");
+    let mut caller = dtls_answered(rig, call, bot).await;
+    caller.complete_handshake().await;
+    let mut leg = caller.leg();
+    caller.await_engine_keyed(&mut leg).await;
+    (caller.toward_engine, leg, caller.socket)
+}
+
+/// What the engine counted for `call`'s parties, from the `CallSummary` its delete emits: what a
+/// failed read adds to its counts. A caller packet the engine refused shows in `packets_dropped`
+/// (a DTLS leg's pre-key media is dropped in the DTLS bridge, which counts it there without a
+/// reason); one it accepted and never tapped shows in `packets_in` with nothing dropped.
+async fn summary_at_delete(rig: &mut Rig, call: &str) -> Vec<Counted> {
+    rig.delete(call).await;
+    let deadline = tokio::time::Instant::now() + SHORT;
+    while tokio::time::Instant::now() < deadline {
+        for event in rig.drained_events() {
+            if let Event::CallSummary { call_id, legs, .. } = event {
+                if call_id == call {
+                    return legs
+                        .into_iter()
+                        .map(|leg| Counted {
+                            packets_in: leg.packets_in,
+                            packets_dropped: leg.packets_dropped,
+                            dropped_by_reason: leg.packets_dropped_by_reason,
+                        })
+                        .collect();
+                }
             }
-            _ => session
-                .handle_timeout(std::time::Instant::now())
-                .expect("caller timer"),
         }
-        while let Some(record) = session.poll_transmit() {
-            socket
-                .send_to(&record, toward_engine)
-                .await
-                .expect("caller send");
-        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let leg = session
-        .keying()
-        .map(|keying| keying.to_secure_leg())
-        .expect("the DTLS handshake completed");
-    (toward_engine, leg, socket)
+    panic!("no CallSummary for {call} within {SHORT:?}");
+}
+
+/// One party's counters in a [`summary_at_delete`].
+#[derive(Debug)]
+struct Counted {
+    packets_in: u64,
+    packets_dropped: u64,
+    dropped_by_reason: std::collections::BTreeMap<String, u64>,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dtls_ws_takeover_call_is_delivered_as_plaintext_never_ciphertext() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let bot = bot(10).await;
     let (toward_engine, mut caller_leg, socket) = dtls_caller(&rig, "dtls", &bot).await;
     let attached = rig.attach("dtls", X3TargetLeg::Caller).await;
@@ -612,17 +592,105 @@ async fn a_dtls_ws_takeover_call_is_delivered_as_plaintext_never_ciphertext() {
             }
         }
     }
-    mdf.read_until(|read| {
-        count(read, from_target()) >= sent_plaintext.len()
-            && count(read, to_target()) >= heard_plaintext.len()
-    })
-    .await;
+    let read = mdf
+        .try_read_until(READ_UNTIL_DEADLINE, |read| {
+            count(read, from_target()) >= sent_plaintext.len()
+                && count(read, to_target()) >= heard_plaintext.len()
+        })
+        .await;
+    if let Err(short) = read {
+        let counted = summary_at_delete(&mut rig, "dtls").await;
+        panic!(
+            "{short} of sent={} heard={}; engine counted per party: {counted:?}",
+            sent_plaintext.len(),
+            heard_plaintext.len()
+        );
+    }
     assert_eq!(
         payloads(&mdf, from_target())[..sent_plaintext.len()],
         sent_plaintext[..],
         "from_target is the caller's plaintext RTP, not the SRTP it sent"
     );
     assert_heard_was_delivered(&heard_plaintext, &payloads(&mdf, to_target()));
+}
+
+/// A caller packet that reaches the engine before the engine holds its DTLS key is dropped, and
+/// counted dropped, never tapped; the packets after the key are tapped. This is the one way a caller
+/// packet may go missing from the interception, and the reason [`dtls_caller`] waits for the
+/// engine's key before it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dtls_packet_sent_before_the_engine_is_keyed_is_counted_dropped_and_never_tapped() {
+    let mut rig = Rig::new().await;
+    let bot = bot(10).await;
+    let mut caller = dtls_answered(&rig, "early", &bot).await;
+    let attached = rig.attach("early", X3TargetLeg::Caller).await;
+    assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+    let mut mdf = rig.accept().await;
+
+    // Keyed here, while the engine has not had this side's Finished: it cannot decrypt yet.
+    let final_flight = caller.keyed_holding_final_flight().await;
+    let mut leg = caller.leg();
+    let seal = |leg: &mut siphon_rtp_srtp::leg::SecureLeg, sequence: u16| {
+        let plaintext = rtp_from(CALLER_SSRC, sequence);
+        let mut sealed = Vec::new();
+        leg.protect(&plaintext, &mut sealed).expect("protect");
+        (plaintext, sealed)
+    };
+    let (early, sealed) = seal(&mut leg, 1);
+    caller.send(&sealed).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    for record in final_flight {
+        caller.send(&record).await;
+    }
+    caller.await_engine_keyed(&mut leg).await;
+    let mut keyed = Vec::new();
+    for sequence in 2..=5u16 {
+        let (plaintext, sealed) = seal(&mut leg, sequence);
+        caller.send(&sealed).await;
+        keyed.push(plaintext);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The positive control: every packet sent after the key is tapped, in order.
+    let read = mdf
+        .try_read_until(SHORT, |read| count(read, from_target()) >= keyed.len())
+        .await;
+    if let Err(short) = read {
+        let counted = summary_at_delete(&mut rig, "early").await;
+        panic!("{short}; engine counted per party: {counted:?}");
+    }
+    let tapped = payloads(&mdf, from_target());
+    assert_eq!(
+        tapped, keyed,
+        "the keyed packets are tapped, and nothing else"
+    );
+    assert!(
+        !tapped.contains(&early),
+        "the pre-key packet is never tapped"
+    );
+
+    // The one packet refused is the pre-key one, dropped by the DTLS bridge before any owner; the
+    // takeover leg's own reasons stay empty, as it never saw it.
+    let counted = summary_at_delete(&mut rig, "early").await;
+    let dropped: u64 = counted.iter().map(|party| party.packets_dropped).sum();
+    assert_eq!(
+        dropped, 1,
+        "the pre-key packet is counted dropped: {counted:?}"
+    );
+    assert!(
+        counted
+            .iter()
+            .all(|party| party.dropped_by_reason.is_empty()),
+        "dropped before the takeover leg, which refused nothing: {counted:?}"
+    );
+    // packets_in counts every datagram the reactor read, the handshake included, so it only shows
+    // the engine was reading; the four tapped and the one dropped are what prove all five arrived.
+    let received: u64 = counted.iter().map(|party| party.packets_in).sum();
+    assert!(
+        received >= 5,
+        "the engine read fewer datagrams than the caller sent packets: {counted:?}"
+    );
 }
 
 /// The latent gap: an interception attached at the offer, on a call whose answer then names `ws_uri`,
