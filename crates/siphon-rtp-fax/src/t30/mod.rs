@@ -7,7 +7,8 @@
 //! - [`session`]: what both roles share: the clock and timers, the negotiated session, failures;
 //! - [`receiver`]: the called terminal's procedure, with and without error correction mode, as a
 //!   sans-I/O state machine;
-//! - [`transmitter`]: the calling terminal's procedure for sending, without error correction mode.
+//! - [`transmitter`]: the calling terminal's procedure for sending, with and without error
+//!   correction mode.
 //!
 //! The parsers take frames off the network: they never panic and borrow from the frame.
 //!
@@ -22,6 +23,7 @@ pub mod ecm;
 pub mod frame;
 pub mod ident;
 pub mod receiver;
+mod send_block;
 pub mod session;
 pub mod transmitter;
 

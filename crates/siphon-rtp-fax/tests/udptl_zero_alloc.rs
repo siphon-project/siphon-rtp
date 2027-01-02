@@ -15,7 +15,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use siphon_rtp_fax::t30::{
-    FcdFrame, Fcf, Frame, ImageData, Output, Receiver, ReceiverConfig, ReceiverEvent,
+    FcdFrame, Fcf, Frame, ImageData, Output, PartialPageRequest, Receiver, ReceiverConfig,
+    ReceiverEvent, Transmitter, TransmitterConfig, TransmitterOutput,
 };
 use siphon_rtp_fax::terminal::{LinkConfig, PageData, ReceivingConfig, ReceivingTerminal};
 use siphon_rtp_fax::{
@@ -396,4 +397,74 @@ fn the_receiving_terminal_takes_ecm_datagrams_without_heap_allocation() {
         "no block is final without a PPS"
     );
     assert_eq!(page_octets, 0);
+}
+
+#[test]
+fn the_transmitter_cuts_and_resends_ecm_blocks_without_heap_allocation() {
+    let mut transmitter = Transmitter::new(TransmitterConfig {
+        pages: 1,
+        ..TransmitterConfig::default()
+    })
+    .unwrap();
+    let response = |fcf, fif| Frame {
+        final_frame: true,
+        fcf,
+        x: false,
+        fif,
+    };
+    transmitter.start(0);
+    // The v2-ecm fixture receiver's DIS: V.17, fine, MR, T.6, ECM.
+    transmitter.frame(
+        response(
+            Fcf::Dis,
+            &[0x20, 0x77, 0x1F, 0x23, 0x01, 0x89, 0x01, 0x01, 0x01, 0x18],
+        ),
+        100,
+    );
+    transmitter.frame(response(Fcf::Cfr, &[]), 4_000);
+    let mut outputs = Vec::new();
+    while let Some(output) = transmitter.poll() {
+        outputs.push(output);
+    }
+    assert_eq!(
+        outputs.last(),
+        Some(&TransmitterOutput::LoadBlock { page: 1, block: 0 }),
+        "{outputs:?}"
+    );
+    let page = vec![0x5Au8; 300 * 256];
+    let mut request = PartialPageRequest::none();
+    for frame in (0..=u8::MAX).step_by(3) {
+        request.set(frame, true);
+    }
+
+    let mut taken = 0;
+    let mut sent = 0;
+    let mut blocks = 0;
+    let first = allocations_in(|| {
+        taken = transmitter.load_block(&page, 5_000);
+        while let Some(output) = transmitter.poll() {
+            if let TransmitterOutput::Block { .. } = output {
+                blocks += 1;
+            }
+        }
+        sent += transmitter.block_frames().map(<[u8]>::len).sum::<usize>();
+    });
+    // The PPS goes out as a frame of its own, outside the measured block path.
+    transmitter.block_sent(10_000);
+    while transmitter.poll().is_some() {}
+    let again = allocations_in(|| {
+        transmitter.frame(response(Fcf::Ppr, request.octets()), 11_000);
+        while let Some(output) = transmitter.poll() {
+            if let TransmitterOutput::Block { .. } = output {
+                blocks += 1;
+            }
+        }
+        sent += transmitter.block_frames().map(<[u8]>::len).sum::<usize>();
+    });
+    assert_eq!(first, 0, "cutting a block allocated {first} times");
+    assert_eq!(again, 0, "sending frames again allocated {again} times");
+    assert_eq!(taken, 256 * 256);
+    assert_eq!(blocks, 2);
+    // 256 frames, then the 86 asked for again, each with its 4 header octets; 3 RCP each time.
+    assert_eq!(sent, (256 + 86) * (4 + 256) + 2 * 3 * 3);
 }

@@ -10,6 +10,7 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use siphon_rtp_fax::t30::{
     FcdFrame, Fcf, Frame, ImageData, PartialPageSignal, PostMessage, Receiver, ReceiverConfig,
+    Transmitter, TransmitterConfig, TransmitterOutput,
 };
 use siphon_rtp_fax::terminal::{LinkConfig, PageData, ReceivingConfig, ReceivingTerminal};
 use siphon_rtp_fax::{
@@ -393,12 +394,61 @@ fn terminal_benchmarks(criterion: &mut Criterion) {
     });
 }
 
+/// The v2-ecm fixture receiver's DIS: V.17, fine, MR, T.6, ECM.
+const ECM_DIS: [u8; 10] = [0x20, 0x77, 0x1F, 0x23, 0x01, 0x89, 0x01, 0x01, 0x01, 0x18];
+
+fn response(fcf: Fcf, fif: &[u8]) -> Frame<'_> {
+    Frame {
+        final_frame: true,
+        fcf,
+        x: false,
+        fif,
+    }
+}
+
+/// A transmitter that negotiated ECM with 256-octet frames and was asked for its first block.
+fn ecm_transmitter() -> Transmitter {
+    let mut transmitter = Transmitter::new(TransmitterConfig::default()).expect("valid config");
+    transmitter.start(0);
+    transmitter.frame(response(Fcf::Dis, &ECM_DIS), 100);
+    transmitter.frame(response(Fcf::Cfr, &[]), 4_000);
+    while let Some(output) = transmitter.poll() {
+        if let TransmitterOutput::LoadBlock { .. } = output {
+            return transmitter;
+        }
+    }
+    panic!("no block asked for");
+}
+
+fn transmitter_benchmarks(criterion: &mut Criterion) {
+    // One full ECM block sent: 64 KiB cut into 256 FCD frames, every frame and the RCPs handed out,
+    // the PPS, and the MCF that asks for the next block. The page never ends, so every block is a
+    // full one. Divide by 256 for the cost of a frame.
+    criterion.bench_function("t30_transmitter_ecm_block", |bencher| {
+        let mut transmitter = ecm_transmitter();
+        let page = vec![0x5au8; 256 * 256 + 1];
+        bencher.iter(|| {
+            let taken = transmitter.load_block(black_box(&page), 5_000);
+            assert_eq!(taken, 256 * 256, "a full block every time");
+            let octets: usize = transmitter.block_frames().map(<[u8]>::len).sum();
+            transmitter.block_sent(6_000);
+            transmitter.transmitted(6_000);
+            transmitter.frame(response(Fcf::Mcf, &[]), 7_000);
+            while let Some(output) = transmitter.poll() {
+                black_box(output);
+            }
+            black_box(octets)
+        });
+    });
+}
+
 criterion_group!(
     benches,
     benchmarks,
     t30_benchmarks,
     receiver_benchmarks,
     ecm_benchmarks,
+    transmitter_benchmarks,
     terminal_benchmarks
 );
 criterion_main!(benches);
