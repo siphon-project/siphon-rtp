@@ -230,11 +230,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             return Err("the held call's actor holds no SRTP leg to give back".to_string());
         }
+        // A plan narrowed while ICE was off is reopened if ICE is on the endpoint again: the datapath
+        // gates it, and `finish_release` keeps the plan's gate for an endpoint the bridge follows.
         let plan = |endpoint: EndpointId| {
             hold.plans
                 .iter()
                 .find(|plan| plan.endpoint == endpoint)
                 .copied()
+                .map(|mut plan| {
+                    if self.held_narrowed_and_armed(hold, endpoint) {
+                        plan.accepted_source = SourceFilter::Any;
+                    }
+                    plan
+                })
         };
         // Each flow starts from the gate and destination it had; the actor's own, which a latch or an
         // ICE selection may have moved, replace them once it has stopped.
@@ -738,7 +746,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
-    async fn rebuild_held_actor(&self, call_id: &str) -> Result<(), String> {
+    pub(in crate::engine) async fn rebuild_held_actor(&self, call_id: &str) -> Result<(), String> {
         let hold = self
             .owned_call_internal(call_id, |call| call.secure_hold.clone())
             .flatten()
@@ -753,9 +761,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .clone()
             .ok_or_else(|| "the old actor reported no state".to_string())?;
         let inputs = self.hold_inputs(call_id)?;
+        // A leg whose ICE was taken off while held restarts on its narrowed gate, never the open one,
+        // unless ICE was put back on it since (the datapath then gates it again).
+        let narrowed = |endpoint: EndpointId, gate: SourceFilter| {
+            self.held_narrowing(&hold, endpoint)
+                .filter(|_| gate == SourceFilter::Any)
+                .unwrap_or(gate)
+        };
         let directions = HeldDirections {
-            near_gate: a_to_b.ingress.1,
-            far_gate: b_to_a.ingress.1,
+            near_gate: narrowed(inputs.near.rtp.id, a_to_b.ingress.1),
+            far_gate: narrowed(inputs.far.rtp.id, b_to_a.ingress.1),
             near_dst: b_to_a.destination,
             far_dst: a_to_b.destination,
         };
@@ -782,13 +797,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         .rtcp
                         .iter()
                         .find(|(ingress, _, _)| Some(*ingress) == endpoint)
-                        .map(|(_, gate, destination)| (*gate, *destination))
+                        .map(|(ingress, gate, destination)| {
+                            (narrowed(*ingress, *gate), *destination)
+                        })
                 };
                 let rtcp: Option<SdesRtcp> = relay(inputs.near.rtcp.map(|rtcp| rtcp.id))
                     .zip(relay(inputs.far.rtcp.map(|rtcp| rtcp.id)));
+                // The actor keys the legs of the bridge kind the call held (passed alongside), not of the transcoding
+                // twin it is now (an `Srtp` call keys its far leg only).
                 let call = self.sdes_actor(
                     call_id,
-                    &inputs,
+                    (&inputs, hold.original),
                     &directions,
                     hold.latch.0 || hold.latch.1,
                     (carry.near_leg.clone(), carry.far_leg.clone()),

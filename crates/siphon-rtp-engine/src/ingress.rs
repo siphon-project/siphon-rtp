@@ -9,7 +9,7 @@
 //! names both addresses rather than a `debug` nobody sees.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use siphon_rtp_datapath::{Datapath, EndpointId, SourceFilter};
 
@@ -77,10 +77,13 @@ pub(crate) enum Refusal {
     PayloadType,
     /// The consumer's mailbox was full or closed, so an accepted datagram was shed.
     MailboxFull,
+    /// The datagram's destination runs ICE and no pair is validated yet, so there is nowhere it may
+    /// be sent (RFC 8445 §12.1.1).
+    IcePending,
 }
 
 impl Refusal {
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u16 {
         match self {
             Self::UnsignalledSource => 1,
             Self::NewSource => 2,
@@ -90,6 +93,7 @@ impl Refusal {
             Self::Unkeyed => 32,
             Self::PayloadType => 64,
             Self::MailboxFull => 128,
+            Self::IcePending => 256,
         }
     }
 
@@ -149,6 +153,10 @@ impl Refusal {
             Self::MailboxFull => {
                 "shed an accepted datagram because the consumer's mailbox was full or closed"
             }
+            Self::IcePending => {
+                "dropped a datagram whose destination runs ICE and has no validated pair yet; it \
+                 is never sent to the signalled address (RFC 8445 §12.1.1)"
+            }
         }
     }
 }
@@ -161,13 +169,13 @@ impl Refusal {
 /// ingress flow, rebuilt with the flow, so a renegotiation that re-gates the flow warns afresh.
 #[derive(Debug, Default)]
 pub(crate) struct RefusalLog {
-    warned: AtomicU8,
+    warned: AtomicU16,
 }
 
 impl Clone for RefusalLog {
     fn clone(&self) -> Self {
         Self {
-            warned: AtomicU8::new(self.warned.load(Ordering::Relaxed)),
+            warned: AtomicU16::new(self.warned.load(Ordering::Relaxed)),
         }
     }
 }
@@ -475,7 +483,12 @@ mod tests {
     #[test]
     fn the_new_refusal_kinds_each_warn_once_per_flow() {
         let log = RefusalLog::default();
-        for refusal in [Refusal::Unkeyed, Refusal::PayloadType, Refusal::MailboxFull] {
+        for refusal in [
+            Refusal::Unkeyed,
+            Refusal::PayloadType,
+            Refusal::MailboxFull,
+            Refusal::IcePending,
+        ] {
             assert!(log.first(refusal));
             assert!(!log.first(refusal));
         }
@@ -563,8 +576,10 @@ mod tests {
             Refusal::NotAuthenticated,
             Refusal::NotSrtp,
             Refusal::UnknownMki,
+            Refusal::MailboxFull,
+            Refusal::IcePending,
         ];
-        let combined = all.iter().fold(0u8, |bits, refusal| bits | refusal.bit());
+        let combined = all.iter().fold(0u16, |bits, refusal| bits | refusal.bit());
         assert_eq!(combined.count_ones() as usize, all.len());
     }
 

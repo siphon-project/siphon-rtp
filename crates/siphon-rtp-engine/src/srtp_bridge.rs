@@ -186,6 +186,13 @@ pub struct SrtpBridge<D: Datapath> {
     /// SRTP `unprotect` above it succeeded, so on a secure leg a source that cannot produce a packet
     /// authenticating under that party's key can never move it.
     latched: DashMap<EndpointId, SocketAddr>,
+    /// The pair ICE validated on each endpoint an RFC 8445 agent or responder gates, read when
+    /// forwarding *out of* that endpoint: the same seam the DTLS bridge follows
+    /// ([`Datapath::watch_ice_validated`]). An endpoint listed here never latches to its media, and
+    /// sends only to the pair a check validated (§12.1.1), never to the signalled address: while no
+    /// pair is validated the datagram is dropped. Written by [`Self::register_shared`], dropped with
+    /// the flow.
+    ice_paths: DashMap<EndpointId, tokio::sync::watch::Receiver<Option<SocketAddr>>>,
     dtls: Arc<DtlsBridge<D>>,
     /// Buffers the crypto transforms write into, reused from one datagram to the next.
     scratch: ScratchPool,
@@ -262,6 +269,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             datapath,
             flows: DashMap::new(),
             latched: DashMap::new(),
+            ice_paths: DashMap::new(),
             scratch: ScratchPool::default(),
         }
     }
@@ -429,6 +437,21 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                 }
             }
         }
+        // RFC 8445 §12.1.1, §8.1.1: an endpoint a check gates sends only to the pair it validated, and
+        // the bridge never learns a source from its media there (docs/security-and-nat.md §4 layer 4).
+        // Decided from the datapath at registration, so a flow rebuilt by a hold's release, a
+        // renegotiation or a re-key follows the pair exactly as the first one did.
+        for (endpoint, ..) in &resolved {
+            match self.datapath.watch_ice_validated(*endpoint) {
+                Some(validated) => {
+                    self.ice_paths.insert(*endpoint, validated);
+                    self.latched.remove(endpoint);
+                }
+                None => {
+                    self.ice_paths.remove(endpoint);
+                }
+            }
+        }
         for (endpoint, ingress_leg, egress_leg, flow) in resolved {
             // A renegotiation re-registers a live call's flows. Whatever is listening to the call
             // was attached to the call, not to one negotiation of it, so its taps move to the
@@ -488,7 +511,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                     // A fresh latch per registration: a renegotiation re-points the leg, and
                     // carrying the old latch would keep replying to the pre-renegotiation source
                     // until the peer's next packet happened to re-latch it.
-                    latch: flow.latch.then(|| {
+                    latch: (flow.latch && !self.ice_paths.contains_key(&endpoint)).then(|| {
                         Arc::new(Mutex::new(match carried {
                             Some(carried) => carried.taps.latch.clone(),
                             None => superseded.get(&endpoint).map_or_else(
@@ -548,6 +571,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             // The learned source outlives nothing: a re-used endpoint id must start from its own
             // signalled address, never from what the previous call's peer happened to send from.
             self.latched.remove(endpoint);
+            self.ice_paths.remove(endpoint);
         }
         self.dtls.deregister(endpoints);
     }
@@ -576,6 +600,31 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
     #[must_use]
     pub fn latched_count(&self) -> usize {
         self.latched.len()
+    }
+
+    /// `endpoint` no longer runs ICE: a flow drawn open for the pair a check validated is narrowed to
+    /// the address its peer signalled (the out address of the flow that sends toward it), and stops
+    /// following a pair. A later registration draws the gate afresh.
+    pub(crate) fn ice_disarmed(&self, endpoint: EndpointId) {
+        if self.ice_paths.remove(&endpoint).is_none() {
+            return;
+        }
+        let signalled = self
+            .flows
+            .iter()
+            .find(|flow| flow.out_endpoint == endpoint)
+            .map(|flow| flow.out_dst);
+        if let Some(mut flow) = self.flows.get_mut(&endpoint) {
+            flow.accepted_source =
+                signalled.map_or(SourceFilter::Closed, |addr| SourceFilter::Exact(addr.ip()));
+        }
+    }
+
+    /// Endpoints whose egress follows a validated ICE pair. Drains with the flows, like
+    /// [`Self::flow_count`].
+    #[must_use]
+    pub fn ice_path_count(&self) -> usize {
+        self.ice_paths.len()
     }
 
     /// The shared SRTP contexts of `party` as `endpoint`'s flow holds them, on either side of it. What
@@ -840,6 +889,19 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             self.datapath.note_dropped(packet.endpoint);
             return;
         }
+        // RFC 8445 §12.1.1: toward an endpoint an ICE check gates, media goes to the validated pair
+        // and nowhere else, so with no pair validated yet the datagram is dropped here, before any
+        // crypto state is spent on it, rather than sent to the signalled address (which for a NATed
+        // peer is nobody) or to whoever sends first.
+        let ice_destination = self
+            .ice_paths
+            .get(&out_endpoint)
+            .map(|validated| *validated.borrow());
+        if ice_destination == Some(None) {
+            refusals.log(Refusal::IcePending, context);
+            self.datapath.note_dropped(packet.endpoint);
+            return;
+        }
         // A flow that forwards nothing yet (a hand-over in progress) learns nothing either: a source
         // that wins the first-packet race must not become the latch of a flow that then carries on.
         // Nor does the flow of a separate RTCP port while the RTP flow it reports on forwards
@@ -1062,10 +1124,9 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         // the same precedence the datapath's `Forward` path applies, and for the same reason. An
         // injected flow's far end is a leg the datapath still relays for, which learns its own
         // symmetric source (RFC 3550 §8) that this bridge never saw.
-        let destination = self
-            .latched
-            .get(&out_endpoint)
-            .map(|latched| *latched)
+        let destination = ice_destination
+            .flatten()
+            .or_else(|| self.latched.get(&out_endpoint).map(|latched| *latched))
             .or_else(|| {
                 injector
                     .as_ref()
@@ -3253,6 +3314,142 @@ mod tests {
             u16::from_be_bytes([clear[2], clear[3]]),
             62,
             "the offset a release left survives a re-registration under the same key"
+        );
+    }
+
+    /// A bridge whose secure endpoint runs ICE (credentials armed, no pair validated yet), signalled
+    /// toward a TEST-NET-1 address nothing answers on: the plain peer's RTP goes out of the secure
+    /// endpoint, so the egress is the ICE one.
+    async fn ice_egress_bridge() -> (
+        Arc<SrtpBridge<UdpLoopbackDatapath>>,
+        UdpLoopbackDatapath,
+        (EndpointId, EndpointId),
+        (UdpSocket, SocketAddr),
+        (UdpSocket, SocketAddr),
+    ) {
+        use siphon_rtp_datapath::IceConfig;
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let (phone_a, addr_a) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (phone_b, addr_b) = phone(Ipv4Addr::new(127, 0, 0, 3)).await;
+        for endpoint in [plain.id, secure.id] {
+            datapath
+                .install_flow(endpoint, FlowAction::Redirect)
+                .expect("redirect");
+        }
+        datapath.set_ice(
+            secure.id,
+            Some(IceConfig {
+                local_ufrag: "AAAAAA".to_owned(),
+                local_pwd: "apasswordapasswordapas".to_owned(),
+            }),
+        );
+        let signalled: SocketAddr = "192.0.2.77:4000".parse().expect("signalled");
+        let bridge = Arc::new(SrtpBridge::new(datapath.clone()));
+        bridge.register(BridgeCallPlan {
+            near_leg: None,
+            far_leg: Some(SecureLeg::new(&key(0xAA), &key(0xBB))),
+            flows: vec![
+                BridgeFlowPlan {
+                    endpoint: plain.id,
+                    ingress_leg: None,
+                    egress_leg: Some(BridgeLeg::Far),
+                    accepted_source: SourceFilter::Exact(addr_a.ip()),
+                    latch: true,
+                    out_endpoint: secure.id,
+                    out_dst: signalled,
+                    rtcp_of: None,
+                },
+                BridgeFlowPlan {
+                    endpoint: secure.id,
+                    ingress_leg: Some(BridgeLeg::Far),
+                    egress_leg: None,
+                    accepted_source: SourceFilter::Any,
+                    latch: true,
+                    out_endpoint: plain.id,
+                    out_dst: addr_a,
+                    rtcp_of: None,
+                },
+            ],
+        });
+        let rx = datapath.rx();
+        let dispatch = bridge.clone();
+        tokio::spawn(async move {
+            while let Ok(packet) = rx.recv_async().await {
+                dispatch.handle(packet).await;
+            }
+        });
+        (
+            bridge,
+            datapath,
+            (plain.id, secure.id),
+            (phone_a, plain.local_addr),
+            (phone_b, addr_b),
+        )
+    }
+
+    /// Toward an endpoint that runs ICE and has no validated pair, a datagram is dropped and counted
+    /// (never sent to the signalled address, RFC 8445 §12.1.1); once a pair is validated the same
+    /// stream goes to that pair, not to the signalled address. The drop is asserted on the datapath's
+    /// own counter, so it is red if the bridge sends toward the signalled address instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ice_egress_drops_and_counts_until_a_pair_is_validated_then_sends_to_it() {
+        let (bridge, datapath, (plain, secure), (phone_a, plain_addr), (phone_b, addr_b)) =
+            ice_egress_bridge().await;
+        assert_eq!(
+            bridge.ice_path_count(),
+            1,
+            "the secure endpoint is followed"
+        );
+        let before = datapath.stats(plain).expect("stats").packets_dropped;
+        for sequence in 0..3 {
+            phone_a
+                .send_to(&rtp(sequence, 0x1111_1111), plain_addr)
+                .await
+                .expect("send");
+        }
+        let mut buffer = [0u8; 2048];
+        assert!(
+            timeout(NEGATIVE, phone_b.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "nothing is sent before a pair is validated"
+        );
+        let counted = datapath.stats(plain).expect("stats").packets_dropped - before;
+        assert!(
+            counted >= 3,
+            "each datagram toward a pair-less ICE endpoint is counted as dropped, counted {counted}"
+        );
+        // A check validates B's pair.
+        datapath.adopt_source(secure, addr_b);
+        phone_a
+            .send_to(&rtp(10, 0x1111_1111), plain_addr)
+            .await
+            .expect("send");
+        let sent = recv(&phone_b).await;
+        assert!(sent.len() > 12, "the stream reaches the validated pair");
+    }
+
+    /// `ice_disarmed` narrows an ICE endpoint's open gate to the address its peer signalled and stops
+    /// the bridge following a pair, so a re-answer that disarms the leg never leaves an open gate on
+    /// a datapath that no longer gates it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disarmed_ice_endpoint_is_gated_on_the_signalled_address() {
+        let (bridge, _datapath, (_, secure), _, _) = ice_egress_bridge().await;
+        assert_eq!(bridge.accepted_source(secure), Some(SourceFilter::Any));
+        bridge.ice_disarmed(secure);
+        assert_eq!(bridge.ice_path_count(), 0);
+        assert_eq!(
+            bridge.accepted_source(secure),
+            Some(SourceFilter::Exact("192.0.2.77".parse().expect("ip"))),
+            "the gate is the signalled peer, not open"
+        );
+        // Disarming an endpoint that is not followed changes nothing.
+        bridge.ice_disarmed(secure);
+        assert_eq!(
+            bridge.accepted_source(secure),
+            Some(SourceFilter::Exact("192.0.2.77".parse().expect("ip")))
         );
     }
 

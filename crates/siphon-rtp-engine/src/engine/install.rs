@@ -22,8 +22,8 @@ use crate::text_pipeline::{TextCall, TextDirectionConfig};
 
 use super::answer::{ingress_rule, with_ptime_override};
 use super::negotiate::{
-    apply_received_from, bridge_source_filter, build_transcode_pair, filter_component,
-    ice_tie_breaker, peer_ice_credentials, RtcpKeying, TranscodePair,
+    apply_received_from, build_transcode_pair, filter_component, ice_tie_breaker,
+    peer_ice_credentials, RtcpKeying, TranscodePair,
 };
 use super::{boxed_error_result, Engine, Leg, PipelineKind};
 
@@ -446,6 +446,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             !latch_off.near && !wiring.near_ice && !wiring.agent_endpoints.contains(&near.rtp.id);
         let far_latch =
             !latch_off.far && !wiring.far_ice && !wiring.agent_endpoints.contains(&far.rtp.id);
+        let gate =
+            |endpoint, addr, asymmetric| self.bridge_gate(endpoint, profile, addr, asymmetric);
         let mut flows = vec![
             // A's ingress → out the far endpoint toward B. Gated to A's effective source (its
             // `received-from` public IP when the offer supplied one).
@@ -453,11 +455,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint: near.rtp.id,
                 ingress_leg: near_side,
                 egress_leg: far_side,
-                accepted_source: bridge_source_filter(
-                    profile,
-                    near_gate_rtp.unwrap_or(a_rtp),
-                    latch_off.near,
-                ),
+                accepted_source: gate(near.rtp.id, near_gate_rtp.unwrap_or(a_rtp), latch_off.near),
                 latch: near_latch,
                 out_endpoint: far.rtp.id,
                 out_dst: far_media_dst,
@@ -468,7 +466,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint: far.rtp.id,
                 ingress_leg: far_side,
                 egress_leg: near_side,
-                accepted_source: bridge_source_filter(profile, far_gate_rtp, latch_off.far),
+                accepted_source: gate(far.rtp.id, far_gate_rtp, latch_off.far),
                 latch: far_latch,
                 out_endpoint: near.rtp.id,
                 out_dst: near_media_dst.unwrap_or(a_rtp),
@@ -480,8 +478,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint: near_rtcp.id,
                 ingress_leg: near_side,
                 egress_leg: far_side,
-                accepted_source: bridge_source_filter(
-                    profile,
+                accepted_source: gate(
+                    near_rtcp.id,
                     near_gate_rtcp.unwrap_or(a_rtcp),
                     latch_off.near,
                 ),
@@ -494,7 +492,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint: far_rtcp.id,
                 ingress_leg: far_side,
                 egress_leg: near_side,
-                accepted_source: bridge_source_filter(profile, far_gate_rtcp, latch_off.far),
+                accepted_source: gate(far_rtcp.id, far_gate_rtcp, latch_off.far),
                 latch: far_latch,
                 out_endpoint: near_rtcp.id,
                 out_dst: near_rtcp_dst.unwrap_or(a_rtcp),
@@ -1085,7 +1083,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // source — on a leg that will never send a check, blackholing B's media. Clear it, so
             // the far leg falls back to the signalled-source gate like any non-ICE leg.
             for endpoint in far.endpoint_ids() {
-                self.datapath.set_ice(endpoint, None);
+                self.disarm_ice(call_id, endpoint);
             }
         }
         // A's leg uses ICE only when A itself offered it: the engine mints credentials for the call
@@ -1095,7 +1093,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let near_uses_ice = near_remote_ice.is_some() && self.checks_run_against(near_peer_is_lite);
         if !near_uses_ice {
             for endpoint in near.endpoint_ids() {
-                self.datapath.set_ice(endpoint, None);
+                self.disarm_ice(call_id, endpoint);
             }
         }
         let sides = [

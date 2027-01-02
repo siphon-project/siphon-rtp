@@ -9,6 +9,22 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **An SDES-SRTP caller behind a NAT that runs ICE is heard on the SDES bridge, and answered.** The
+  bridge drew its ingress gate on the signalled address whatever the leg ran, so on the default
+  profile every datagram from the caller's real pair was dropped as an unsignalled source, and its
+  replies went to the signalled address, which is nobody (RFC 8445 §7.3.1.3). An ICE leg of the SDES
+  bridge (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`) now leaves admission to the datapath's layer-4
+  gate, which takes only the pair a connectivity check validated, and sends only to that pair
+  (§12.1.1), as the DTLS bridge does. With no pair validated the datagram is dropped, counted and
+  logged once, never sent to the signalled address, and the bridge never latches an ICE endpoint to
+  its media. A leg without ICE keeps the exact gate and the latch. Because the bridge now follows the
+  pair, an SDES party of it moves to a later nomination on a frame its own key authenticates, ingress
+  and egress together, instead of on the ICE rule with its replies left on the old pair. A call held
+  in the decoding actor keeps following the pair, and the flows a release rebuilds do too. An HA
+  restore of a call that ran ICE, and a re-answer that takes ICE off a leg, no longer leave an open
+  source gate on an endpoint nothing gates: the flow is gated on the signalled address until ICE
+  runs again. On the XDP backend a later nomination is still followed without proof.
+
 - **`join_leg` joins a host whose kept leg keeps a separate RTCP port.** A desk phone or trunk caller
   without `a=rtcp-mux` was refused `join-leg-rtcp-not-muxed` even as the host, so no browser could be
   joined to it. The relay now carries the host's RTCP port both ways (RFC 3550 section 7.1): its

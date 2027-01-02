@@ -5,8 +5,8 @@
 //! ([`Engine::set_pipeline`]), which is also every time the keys of a leg can change hands: a plain leg
 //! moves on its peer's media, a leg the engine keys moves only on a datagram it authenticates with
 //! that leg's inbound key, and every other leg (one whose SRTP the engine relays without holding a
-//! key, a seat, a takeover, a data-only association, a joined or lent leg, an SDES bridge party)
-//! follows on the hardened ICE rule alone ([`IceMoveAuthority::IceRule`]). Setting the authority
+//! key, a seat, a takeover, a data-only association, a joined or lent leg, the plain party of a
+//! bridge) follows on the hardened ICE rule alone ([`IceMoveAuthority::IceRule`]). Setting the authority
 //! starts a new epoch, so a probe taken or verified under the keys of before never commits after.
 //!
 //! A keyed leg whose key is not installed yet (a DTLS handshake still running, an actor not yet handed
@@ -30,7 +30,9 @@ use siphon_rtp_datapath::{Datapath, EndpointId, IceConfig, IceMoveAuthority};
 
 use crate::dtls_bridge::IceProbeKey as ProbeKey;
 use crate::ice::driver::EarlyHeld;
+use crate::srtp_bridge::BridgeLeg;
 
+use super::super::promote::party_keying::Keying;
 use super::super::{Call, Engine, Party, PipelineKind};
 
 /// The ICE ticks (20 ms each in the daemon, so 30 s) a keyed leg waiting for its first key is looked at
@@ -51,10 +53,19 @@ pub(in crate::engine) fn ice_move_authority(
     party: Party,
 ) -> IceMoveAuthority {
     match kind.party_keying() {
-        // A crypto bridge sends each party's media where it was signalled; only the DTLS bridge
-        // follows the pair ICE selected, so only its DTLS-keyed parties can be moved by probe.
+        // A crypto bridge follows the pair ICE selected for the parties it keys itself: the DTLS
+        // bridge for its DTLS-keyed parties, the SDES bridge (`SrtpBridge`) for its SDES parties
+        // (`kind.bridges_sdes`). Each holds the party's inbound key, so a later nomination moves
+        // such a party on a frame that key authenticates (RFC 3711 §3.3 for SDES, RFC 5764 for
+        // DTLS). The plain party of a bridge, and an SDES party the DTLS bridge carries on its plain
+        // side (a DTLS transcrypt), has no key here to check a probe with and moves on the ICE rule.
         Some(keying) if kind.is_crypto_bridge() => {
-            if keying.of(party).is_dtls() {
+            let bridge_keyed = match keying.of(party) {
+                Keying::Dtls => true,
+                Keying::Sdes => kind.bridges_sdes(),
+                Keying::Plain => false,
+            };
+            if bridge_keyed {
                 IceMoveAuthority::Authenticated
             } else {
                 IceMoveAuthority::IceRule
@@ -231,8 +242,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The inbound key of `party`'s leg of `call` on `endpoint`, from whichever owner holds it: its
     /// DTLS association, the media actor of its call, or the call itself for a single-leg call keyed
     /// from the SDP (`near_secure_key`). Reads no engine map but `endpoint_calls` and the owners', so
-    /// it can run while the caller holds the call. (No SDES bridge party is ever `Authenticated`: see
-    /// [`ice_move_authority`].)
+    /// it can run while the caller holds the call.
     fn call_probe_key(&self, call: &Call, party: Party, endpoint: EndpointId) -> Option<ProbeKey> {
         if let Some(key) = self.dtls_bridge().ice_probe_key(endpoint) {
             return Some(key);
@@ -247,6 +257,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Party::Near => near.or_else(|| call.near_secure_key.as_ref().map(|key| key.0.clone())),
             Party::Far => far,
         }
+        // An SDES party the SDES bridge relays: the contexts its flow on this endpoint decrypts with.
+        .or_else(|| {
+            self.bridge.party_leg(
+                endpoint,
+                match party {
+                    Party::Near => BridgeLeg::Near,
+                    Party::Far => BridgeLeg::Far,
+                },
+            )
+        })
         .map(ProbeKey::Leg)
     }
 }
@@ -283,10 +303,11 @@ mod tests {
         }
     }
 
-    /// A crypto bridge sends to the signalled address; the DTLS bridge alone follows the selected
-    /// pair, so its DTLS parties move by probe and every other party of a bridge on the ICE rule.
+    /// A crypto bridge moves by probe the parties whose key it holds and follows the selected pair
+    /// for: its DTLS parties, and the SDES parties of the SDES bridge. The plain party of a bridge, and
+    /// an SDES party the DTLS bridge carries on its plain side, move on the ICE rule.
     #[test]
-    fn on_a_crypto_bridge_only_a_dtls_party_moves_by_probe() {
+    fn on_a_crypto_bridge_only_a_party_it_keys_moves_by_probe() {
         for (kind, party) in [
             (PipelineKind::Dtls, Party::Far),
             (PipelineKind::DtlsOfferer, Party::Near),
@@ -294,6 +315,10 @@ mod tests {
             (PipelineKind::DtlsBoth, Party::Far),
             (PipelineKind::DtlsOffererTranscrypt, Party::Near),
             (PipelineKind::DtlsTranscrypt, Party::Far),
+            (PipelineKind::Srtp, Party::Far),
+            (PipelineKind::SrtpOfferer, Party::Near),
+            (PipelineKind::SrtpTranscrypt, Party::Near),
+            (PipelineKind::SrtpTranscrypt, Party::Far),
         ] {
             assert_eq!(
                 ice_move_authority(kind, true, party),
@@ -302,10 +327,8 @@ mod tests {
             );
         }
         for (kind, party) in [
-            (PipelineKind::Srtp, Party::Far),
             (PipelineKind::Srtp, Party::Near),
-            (PipelineKind::SrtpOfferer, Party::Near),
-            (PipelineKind::SrtpTranscrypt, Party::Near),
+            (PipelineKind::SrtpOfferer, Party::Far),
             (PipelineKind::Dtls, Party::Near),
             (PipelineKind::DtlsOfferer, Party::Far),
             (PipelineKind::DtlsOffererTranscrypt, Party::Far),

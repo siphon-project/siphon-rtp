@@ -9,6 +9,7 @@ use siphon_rtp_srtp::leg::{SecureLeg, SecureLegRollover};
 use siphon_rtp_srtp::sdes::{CryptoAttribute, CryptoSuite, Mki, SrtpKeyMaterial};
 use siphon_rtp_srtp::StreamRollover;
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use super::snapshot_floor;
@@ -239,6 +240,33 @@ pub(super) fn restore_source_filter(filter: crate::ha::SourceFilterSnapshot) -> 
         SourceFilterSnapshot::Any => SourceFilter::Any,
         SourceFilterSnapshot::Closed => SourceFilter::Closed,
     }
+}
+
+/// The gate a restored flow on `endpoint` is installed with. An ICE leg's checkpointed gate is open
+/// (`SourceFilter::Any`: the datapath's layer-4 gate admits only the validated pair), but the standby
+/// does not re-arm ICE on a restored endpoint (it carries no peer credentials; the next ICE restart
+/// does), so there nothing would admit the pair and an open gate would take a datagram from anyone
+/// (docs/security-and-nat.md §4 layer 2). Until the endpoint carries ICE again, a call that ran ICE
+/// is gated on the address its peer signalled (`signalled`), `Closed` when the record has none.
+///
+/// `ice_rule` says the flow is an ICE leg's rule and not merely an open one: `Any` is also the gate of
+/// a `symmetric` leg that runs no ICE, which latches and must stay open. A relay flow carries its latch
+/// policy, and an ICE rule is the one with no latch (`ingress_rule`), so only that is narrowed. A
+/// bridge flow carries no latch, so every open bridge gate of a call that ran ICE is narrowed.
+fn restored_gate<D: Datapath>(
+    datapath: &D,
+    (endpoint, gate): (EndpointId, SourceFilter),
+    (ran_ice, ice_rule): (bool, bool),
+    signalled: Option<SocketAddr>,
+) -> SourceFilter {
+    if gate != SourceFilter::Any
+        || !ran_ice
+        || !ice_rule
+        || datapath.watch_ice_validated(endpoint).is_some()
+    {
+        return gate;
+    }
+    signalled.map_or(SourceFilter::Closed, |addr| SourceFilter::Exact(addr.ip()))
 }
 
 /// Map a snapshot latch policy back to the datapath [`LatchPolicy`] on restore.
@@ -1013,7 +1041,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let action = FlowAction::Forward(ForwardRule {
                 out_endpoint: out.id,
                 out_dst: flow.out_dst,
-                accepted_source: restore_source_filter(flow.accepted_source),
+                accepted_source: restored_gate(
+                    &self.datapath,
+                    (installed_on.id, restore_source_filter(flow.accepted_source)),
+                    (
+                        snapshot.ice.is_some(),
+                        matches!(restore_latch(flow.latch), LatchPolicy::Off),
+                    ),
+                    snapshot
+                        .flows
+                        .iter()
+                        .find(|other| other.out == flow.installed_on)
+                        .and_then(|other| other.out_dst),
+                ),
                 latch: restore_latch(flow.latch),
                 rtcp_to_userspace: flow.rtcp_to_userspace,
             });
@@ -1065,7 +1105,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint: endpoint.id,
                 ingress_leg,
                 egress_leg,
-                accepted_source: restore_source_filter(plan.accepted_source),
+                accepted_source: restored_gate(
+                    &self.datapath,
+                    (endpoint.id, restore_source_filter(plan.accepted_source)),
+                    (snapshot.ice.is_some(), true),
+                    secure
+                        .bridge_flows
+                        .iter()
+                        .find(|other| other.out == plan.endpoint)
+                        .map(|other| other.out_dst),
+                ),
                 // Derived rather than replicated: the HA record carries no per-flow latch flag, and
                 // adding one would change the blob format for a bit that is a function of state the
                 // record already holds. A restored call latches unless it carries ICE, whose agent

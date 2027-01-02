@@ -579,6 +579,24 @@ const ROWS: &[Row] = &[
         callee_moves: Some(Moves::OnAuthenticatedProbe),
     },
     Row {
+        call_id: "kinds-sdes-callee",
+        caller: Keying::Plain,
+        callee: Keying::Sdes,
+        decoding: false,
+        kind: PipelineKind::Srtp,
+        caller_moves: None,
+        callee_moves: Some(Moves::OnAuthenticatedProbe),
+    },
+    Row {
+        call_id: "kinds-sdes-to-sdes",
+        caller: Keying::Sdes,
+        callee: Keying::Sdes,
+        decoding: false,
+        kind: PipelineKind::SrtpTranscrypt,
+        caller_moves: Some(Moves::OnAuthenticatedProbe),
+        callee_moves: Some(Moves::OnAuthenticatedProbe),
+    },
+    Row {
         call_id: "kinds-sdes-callee-media",
         caller: Keying::Plain,
         callee: Keying::Sdes,
@@ -683,6 +701,19 @@ async fn a_dtls_callee_on_the_bridge_moves_only_on_an_authenticated_probe() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dtls_callee_on_the_media_actor_moves_only_on_an_authenticated_probe() {
     run_row(row("kinds-dtls-callee-media")).await;
+}
+
+/// The far party of the SDES bridge: its keys sit in the bridge's relay, which the datapath cannot
+/// consult, so the bridge's own key authenticates the probe (`ice_move_authority`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_callee_on_the_bridge_moves_only_on_an_authenticated_probe() {
+    run_row(row("kinds-sdes-callee")).await;
+}
+
+/// Both parties of the SDES transcrypt bridge move only on a frame their own key authenticates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_parties_of_the_sdes_transcrypt_bridge_move_only_on_an_authenticated_probe() {
+    run_row(row("kinds-sdes-to-sdes")).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

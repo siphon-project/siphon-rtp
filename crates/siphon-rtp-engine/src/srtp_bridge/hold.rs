@@ -99,7 +99,12 @@ impl<D: siphon_rtp_datapath::Datapath + Clone + 'static> SrtpBridge<D> {
         let Some(mut flow) = self.flows.get_mut(&finished.endpoint) else {
             return false;
         };
-        if let Some(gate) = finished.gate {
+        // An ICE endpoint's gate stays open: the datapath's layer-4 gate admits the validated pair,
+        // and the actor's gate is narrowed to the pair it followed, which a later nomination leaves.
+        if let Some(gate) = finished
+            .gate
+            .filter(|_| !self.ice_paths.contains_key(&finished.endpoint))
+        {
             flow.accepted_source = gate;
         }
         if let Some(destination) = finished.destination {
@@ -144,6 +149,7 @@ impl<D: siphon_rtp_datapath::Datapath + Clone + 'static> SrtpBridge<D> {
                 let (_, flow) = self.flows.remove(endpoint)?;
                 // The learned source goes with the flow; the actor latches for itself while it holds.
                 self.latched.remove(endpoint);
+                self.ice_paths.remove(endpoint);
                 Some(HeldFlow {
                     endpoint: *endpoint,
                     last: flow.track.seal(),

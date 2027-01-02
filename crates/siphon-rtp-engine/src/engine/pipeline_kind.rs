@@ -210,6 +210,14 @@ impl PipelineKind {
         )
     }
 
+    /// Whether the call's SDES party (or parties) is relayed by the SDES bridge
+    /// ([`crate::srtp_bridge::SrtpBridge`]), which holds its key and follows the pair ICE selected. An
+    /// SDES party that the DTLS bridge carries on its plain side (`DtlsOffererTranscrypt`,
+    /// `DtlsTranscrypt`) is not.
+    pub(super) fn bridges_sdes(self) -> bool {
+        matches!(self, Self::Srtp | Self::SrtpOfferer | Self::SrtpTranscrypt)
+    }
+
     /// Whether the call's media is decoded to PCM and re-encoded on its way through the engine — the
     /// complement of the payload leaving exactly as it arrived. The relay and the crypto bridges
     /// forward the payload verbatim (a bridge re-encrypts, it does not re-encode); the rest run a

@@ -10,10 +10,14 @@
 //! sweep, but only when it changes: an actor built after it (a re-answer that rebuilds it, a relay
 //! promoted into it) is seeded from the datapath instead. On a lite engine nothing reached it at all.
 
-use siphon_rtp_datapath::{Datapath, EndpointId};
+use std::net::SocketAddr;
+
+use siphon_rtp_datapath::{Datapath, EndpointId, SourceFilter};
+use siphon_rtp_proto::ProfileFlags;
 
 use crate::media_pipeline::{MediaCall, MediaControl};
 
+use super::super::negotiate::{bridge_source_filter, SourcePosture};
 use super::super::Engine;
 use super::AnswerWiring;
 
@@ -25,6 +29,97 @@ tokio::task_local! {
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Take ICE off `endpoint` of `call_id`, whose connectivity check no longer gates it. A flow the SDES
+    /// bridge holds on it was drawn open on the strength of that check, so it is narrowed to the address
+    /// its flow was registered toward (what the peer signalled) first (`SrtpBridge::ice_disarmed`): were
+    /// the install that follows to fail, the old flow would otherwise keep an open gate on an endpoint
+    /// nothing gates any more. A held call's bridge flows are parked in its hold record, so the same
+    /// narrowing is applied there, and remembered for a held actor rebuilt after a failed answer.
+    pub(in crate::engine) fn disarm_ice(&self, call_id: &str, endpoint: EndpointId) {
+        let was_ice = self.datapath.watch_ice_validated(endpoint).is_some();
+        self.bridge.ice_disarmed(endpoint);
+        if was_ice {
+            self.narrow_held_plans(call_id, endpoint);
+        }
+        self.datapath.set_ice(endpoint, None);
+    }
+
+    /// The gate `hold` narrowed `endpoint` to while ICE was off it, unless ICE is on the endpoint again
+    /// (the datapath then gates it, so the narrowing no longer stands). The hold's record is never
+    /// edited back: whether the endpoint carries ICE is read from the datapath at each use.
+    pub(in crate::engine) fn held_narrowing(
+        &self,
+        hold: &crate::engine::promote::secure_hold::SecureHold,
+        endpoint: EndpointId,
+    ) -> Option<SourceFilter> {
+        hold.narrowed
+            .iter()
+            .find(|(narrowed, _)| *narrowed == endpoint)
+            .filter(|_| self.datapath.watch_ice_validated(endpoint).is_none())
+            .map(|(_, gate)| *gate)
+    }
+
+    /// Whether `hold` narrowed `endpoint` and ICE has been put back on it since.
+    pub(in crate::engine) fn held_narrowed_and_armed(
+        &self,
+        hold: &crate::engine::promote::secure_hold::SecureHold,
+        endpoint: EndpointId,
+    ) -> bool {
+        hold.narrowed
+            .iter()
+            .any(|(narrowed, _)| *narrowed == endpoint)
+            && self.datapath.watch_ice_validated(endpoint).is_some()
+    }
+
+    /// The held plans of `call_id` on `endpoint`, narrowed from open to the address they send toward.
+    fn narrow_held_plans(&self, call_id: &str, endpoint: EndpointId) {
+        let Some(mut call) = self.calls.get_mut(call_id) else {
+            return;
+        };
+        let Some(hold) = call.secure_hold.as_mut() else {
+            return;
+        };
+        let sends_toward = hold
+            .plans
+            .iter()
+            .find(|plan| plan.out_endpoint == endpoint)
+            .map(|plan| plan.out_dst);
+        let narrowed =
+            sends_toward.map_or(SourceFilter::Closed, |addr| SourceFilter::Exact(addr.ip()));
+        let mut changed = false;
+        for plan in hold
+            .plans
+            .iter_mut()
+            .filter(|plan| plan.endpoint == endpoint && plan.accepted_source == SourceFilter::Any)
+        {
+            plan.accepted_source = narrowed;
+            changed = true;
+        }
+        if changed {
+            hold.narrowed.push((endpoint, narrowed));
+        }
+    }
+
+    /// The source gate of one SDES-bridge flow's ingress endpoint. An endpoint an ICE check gates is
+    /// [`SourcePosture::Ice`]: the bridge's own gate runs open because the datapath's layer-4 gate
+    /// already admits only the pair a connectivity check validated, and that pair legitimately need not
+    /// be the signalled address (RFC 8445 §7.3.1.3, §7.3.1.5), so gating on the address too would drop
+    /// a NATed peer's media (docs/security-and-nat.md §4 layers 2 and 4). Anywhere else it is the
+    /// signalled-source gate the profile asks for.
+    pub(in crate::engine) fn bridge_gate(
+        &self,
+        endpoint: EndpointId,
+        profile: &ProfileFlags,
+        addr: SocketAddr,
+        asymmetric: bool,
+    ) -> SourceFilter {
+        if self.datapath.watch_ice_validated(endpoint).is_some() {
+            SourcePosture::Ice.gate(addr)
+        } else {
+            bridge_source_filter(profile, addr, asymmetric)
+        }
+    }
+
     /// Whether connectivity checks run on a leg toward a peer that is (`peer_is_lite`) or is not a lite
     /// agent. Between a lite engine (no `--ice-full`) and a lite peer none do: neither side initiates
     /// a check, and each sends to the other's candidate, which for a lite agent is its host candidate,

@@ -6,10 +6,14 @@
 //! 5737) and sends its checks, DTLS records and media from its host candidate, the shape ICE exists
 //! for (RFC 8445 §7.3.1.3). The lite responder validates the nominating check from the real source
 //! (§7.3.1.5), and the media actor that owns the leg has to follow it: accept that source, and send
-//! to it (§12.1.1). The bridge kinds already did; every `*Media` kind dropped the party's media as
-//! an unsignalled source and sent its own into the void.
+//! to it (§12.1.1). Every `*Media` kind used to drop the party's media as an unsignalled source and
+//! send its own into the void; the SDES bridge (`PipelineKind::SrtpOfferer`) did the same until it
+//! gated on and sent to the validated pair, as the DTLS bridge does (the tests at the end of this
+//! file).
 
-use super::secure_hold::{engine_with_dispatcher, sdes_key, Heard, Phone, Rig, LOUD};
+use super::secure_hold::{
+    engine_with_dispatcher, sdes_key, srtp_offerer_rig, Heard, Phone, Rig, LOUD,
+};
 use super::*;
 use siphon_rtp_dtls::DtlsCertificate;
 
@@ -27,7 +31,13 @@ fn decoding() -> ProfileFlags {
 
 /// `base` (an SDP whose `c=` is the signalled address) as a NATed ICE agent presents it: its
 /// credentials, its host candidate `real` and the signalled address as its srflx candidate.
-fn natted(base: &str, ufrag: &str, pwd: &str, signalled: SocketAddr, real: SocketAddr) -> String {
+pub(super) fn natted(
+    base: &str,
+    ufrag: &str,
+    pwd: &str,
+    signalled: SocketAddr,
+    real: SocketAddr,
+) -> String {
     base.replacen(
         "t=0 0\r\n",
         &format!("t=0 0\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\n"),
@@ -44,7 +54,7 @@ fn natted(base: &str, ufrag: &str, pwd: &str, signalled: SocketAddr, real: Socke
 }
 
 /// A nominating check (USE-CANDIDATE, RFC 8445 §7.1.1) at `priority`, from `socket` to `engine`.
-async fn nominate(
+pub(super) async fn nominate(
     socket: &UdpSocket,
     engine: SocketAddr,
     username: &str,
@@ -76,7 +86,7 @@ async fn assert_heard_both_ways(rig: &mut Rig, what: &str) -> (Heard, Heard) {
     let (at_a, at_b) = rig.run(30, LOUD, None).await;
     assert!(
         at_a.media.len() >= 25 && at_b.media.len() >= 25,
-        "{what}: both parties hear the call through the media actor, A heard {} and B heard {} of 30",
+        "{what}: both parties hear the call, A heard {} and B heard {} of 30",
         at_a.media.len(),
         at_b.media.len(),
     );
@@ -90,8 +100,12 @@ async fn assert_stranger_dropped(rig: &mut Rig, near: SocketAddr, sealed: bool) 
     let stranger = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 4), 0))
         .await
         .expect("bind stranger");
-    for sequence in 0..5u16 {
-        let packet = g711_rtp(0, 40_000 + sequence, 0x5555_5555, LOUD);
+    // A fresh run of sequence numbers each call: a sealed stranger reusing a number would be refused by
+    // the phone's own SRTP context (RFC 3711 §3.3.1), not by the engine.
+    static NEXT_RUN: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(40_000);
+    let first = NEXT_RUN.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
+    for sequence in first..first + 5 {
+        let packet = g711_rtp(0, sequence, 0x5555_5555, LOUD);
         let datagram = if sealed { rig.a.seal(&packet) } else { packet };
         stranger.send_to(&datagram, near).await.expect("stranger");
     }
@@ -192,6 +206,32 @@ async fn sdes_offerer_rig(
     call_id: &'static str,
     profile: ProfileFlags,
 ) -> (Rig, SocketAddr, (String, String)) {
+    sdes_offerer_rig_validating(call_id, profile, true).await
+}
+
+/// [`sdes_offerer_rig`] that nominates A's pair only when `validated`: without it no check has reached
+/// the engine, so no pair is validated and A's media has nowhere it may come from.
+async fn sdes_offerer_rig_validating(
+    call_id: &'static str,
+    profile: ProfileFlags,
+    validated: bool,
+) -> (Rig, SocketAddr, (String, String)) {
+    let (rig, near, credentials, _) =
+        sdes_offerer_rig_with(call_id, profile, validated, false).await;
+    (rig, near, credentials)
+}
+
+/// The far (plain) party's engine address and credentials, when it runs ICE.
+type FarIce = Option<(SocketAddr, (String, String))>;
+
+/// [`sdes_offerer_rig_validating`] whose callee, when `far_ice`, is a NATed ICE party too (its
+/// signalled address is a TEST-NET-1 one, its real one a loopback host) that has nominated its pair.
+async fn sdes_offerer_rig_with(
+    call_id: &'static str,
+    profile: ProfileFlags,
+    validated: bool,
+    far_ice: bool,
+) -> (Rig, SocketAddr, (String, String), FarIce) {
     let engine = engine_with_dispatcher();
     let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
     let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
@@ -207,25 +247,61 @@ async fn sdes_offerer_rig(
             signalled,
             addr_a,
         ),
-        plain_far_leg(),
+        ProfileFlags {
+            ice: far_ice.then(|| "force".to_owned()),
+            ..plain_far_leg()
+        },
     )
     .await;
-    let answered = answer_from_b(&engine, call_id, sdp_for(addr_b, true), profile).await;
+    let far_signalled: SocketAddr = "192.0.2.11:40002".parse().expect("far signalled");
+    let answer_sdp = if far_ice {
+        natted(
+            &sdp_for(far_signalled, true),
+            B_UFRAG,
+            B_PWD,
+            far_signalled,
+            addr_b,
+        )
+    } else {
+        sdp_for(addr_b, true)
+    };
+    let answered = answer_from_b(&engine, call_id, answer_sdp, profile).await;
+    let far = if far_ice {
+        let username = format!(
+            "{}:{B_UFRAG}",
+            offered.ice_ufrag.clone().expect("engine ufrag toward B")
+        );
+        let pwd = offered.ice_pwd.clone().expect("engine pwd toward B");
+        nominate(
+            &phone_b,
+            offered.remote_rtp,
+            &username,
+            &pwd,
+            0x7E00_00FF,
+            8,
+        )
+        .await;
+        Some((offered.remote_rtp, (username, pwd)))
+    } else {
+        None
+    };
     let engine_key = *answered.crypto.first().expect("engine key toward A");
     let username = format!(
         "{}:{A_UFRAG}",
         answered.ice_ufrag.clone().expect("engine ufrag")
     );
     let pwd = answered.ice_pwd.clone().expect("engine pwd");
-    nominate(
-        &phone_a,
-        answered.remote_rtp,
-        &username,
-        &pwd,
-        0x7E00_00FF,
-        7,
-    )
-    .await;
+    if validated {
+        nominate(
+            &phone_a,
+            answered.remote_rtp,
+            &username,
+            &pwd,
+            0x7E00_00FF,
+            7,
+        )
+        .await;
+    }
     let mut a = Phone::new(
         Arc::new(phone_a),
         answered.remote_rtp,
@@ -244,7 +320,7 @@ async fn sdes_offerer_rig(
     };
     // One ICE tick, as the driver runs every 20 ms: a keyed leg found keyed moves onto the probe.
     settle(&rig).await;
-    (rig, answered.remote_rtp, (username, pwd))
+    (rig, answered.remote_rtp, (username, pwd), far)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1033,14 +1109,11 @@ async fn a_dtls_caller_on_the_media_actor_moves_only_on_a_probe_its_key_authenti
     assert_moves_only_on_an_authenticated_probe(rig, near, credentials, "the actor's key").await;
 }
 
-/// An SDES bridge party's media is relayed with keys the datapath cannot use to check a probe, so a
-/// later nomination moves its path on the ICE rule alone: the caller's frames from the nominated
-/// socket reach B once its check moved the path. The bridge's own egress is not asserted: on an ICE leg
-/// the SDES bridge has no latch and sends to the signalled `out_dst` (TEST-NET here), so A hears nothing
-/// of B even before a move. That is the bridge's egress gap, which a later change closes by sending to
-/// the pair ICE selected.
+/// A later nomination of an SDES bridge party moves its path once its next genuine frame from the
+/// nominated socket has been authenticated as a probe, and the bridge's reply follows it: what A
+/// sends from the moved socket reaches B, and the path is the moved one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_sdes_caller_on_the_bridge_moves_on_the_ice_rule() {
+async fn an_sdes_caller_on_the_bridge_follows_a_later_nomination_once_its_frame_authenticates() {
     let profile = ProfileFlags {
         flags: vec!["symmetric".to_owned()],
         ..ProfileFlags::default()
@@ -1076,7 +1149,7 @@ async fn an_sdes_caller_on_the_bridge_moves_on_the_ice_rule() {
     assert_eq!(
         near_path(&rig).1,
         Some(moved_addr),
-        "the path follows on the ICE rule"
+        "the path follows the authenticated probe"
     );
     assert_eq!(
         rig.engine.datapath().ice_move_counters(endpoint).refusals,
@@ -1407,4 +1480,509 @@ async fn a_dtls_caller_that_switches_pair_before_its_handshake_keys_on_the_new_p
     let near = near_path(&rig).0;
     assert!(rig.engine.ice_awaiting_keys.is_empty());
     assert_eq!(rig.engine.datapath().ice_move_counters(near).refusals, 0);
+}
+
+// ---- The SDES bridge on a NATed ICE caller (`PipelineKind::SrtpOfferer`) ----
+
+/// A's engine-side RTP endpoint on the call.
+fn near_endpoint(rig: &Rig) -> EndpointId {
+    rig.engine
+        .calls
+        .get(rig.call_id)
+        .map(|call| call.near.rtp.id)
+        .expect("the call")
+}
+
+/// The caller sends its checks, and its SRTP, from a host candidate that is not the address its SDP
+/// signalled, on the default profile (neither `symmetric` nor `subnet-source`): the bridge admits the
+/// pair the check validated (RFC 8445 §7.3.1.5, §12) and answers it there, so both parties hear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_natted_sdes_ice_caller_is_heard_on_the_bridge_both_ways() {
+    let (mut rig, _, _) = sdes_offerer_rig("nat-sdes-bridge", ProfileFlags::default()).await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    assert_heard_both_ways(&mut rig, "SDES bridge").await;
+    let near = near_endpoint(&rig);
+    assert_eq!(
+        rig.engine.bridge.accepted_source(near),
+        Some(siphon_rtp_datapath::SourceFilter::Any),
+        "an ICE leg's source is the validated pair, which the datapath's layer-4 gate enforces"
+    );
+    assert_eq!(
+        rig.engine.bridge.latched_source(near),
+        None,
+        "an ICE leg is never latched by its media"
+    );
+}
+
+/// Until a connectivity check has validated a pair, nothing is admitted from the caller, nothing is
+/// forwarded and nothing is sent toward it (RFC 8445 §12.1.1); once it has, the call carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_bridge_carries_nothing_until_a_pair_is_validated() {
+    let (mut rig, near, (username, pwd)) = sdes_offerer_rig_validating(
+        "nat-sdes-bridge-unvalidated",
+        ProfileFlags::default(),
+        false,
+    )
+    .await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    let (at_a, at_b) = rig.run(10, LOUD, None).await;
+    assert!(
+        at_a.media.is_empty() && at_b.media.is_empty(),
+        "before validation A heard {} and B heard {}",
+        at_a.media.len(),
+        at_b.media.len()
+    );
+    assert_eq!(rig.engine.bridge.latched_source(near_endpoint(&rig)), None);
+    // The check validates the pair, and the same streams now cross.
+    nominate(&rig.a.socket, near, &username, &pwd, 0x7E00_00FF, 7).await;
+    settle(&rig).await;
+    assert_heard_both_ways(&mut rig, "after the check validated the pair").await;
+}
+
+/// A stranger that holds A's key (the strongest one) and sends from a source no check validated is
+/// dropped before and after validation, and nothing the callee sends is ever aimed at it (RTPbleed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_bridge_never_admits_or_answers_a_source_no_check_validated() {
+    let (mut rig, near, (username, pwd)) =
+        sdes_offerer_rig_validating("nat-sdes-bridge-stranger", ProfileFlags::default(), false)
+            .await;
+    let stranger = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 4), 0))
+        .await
+        .expect("bind stranger");
+    // Before any pair is validated.
+    assert_stranger_dropped(&mut rig, near, true).await;
+    nominate(&rig.a.socket, near, &username, &pwd, 0x7E00_00FF, 7).await;
+    settle(&rig).await;
+    assert_heard_both_ways(&mut rig, "after validation").await;
+    // After it: the stranger sends A's own sealed frames, and the callee keeps talking.
+    let _ = rig.b.listen(Duration::from_millis(150)).await;
+    for _ in 0..10 {
+        let packet = g711_rtp(0, rig.a.next_sequence, rig.a.ssrc, LOUD);
+        rig.a.next_sequence = rig.a.next_sequence.wrapping_add(1);
+        stranger
+            .send_to(&rig.a.seal(&packet), near)
+            .await
+            .expect("stranger");
+        rig.b.send_frame(LOUD, 0).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut buffer = [0u8; 2048];
+    let reply =
+        tokio::time::timeout(Duration::from_millis(200), stranger.recv_from(&mut buffer)).await;
+    assert!(
+        reply.is_err(),
+        "nothing is ever sent to a source no check validated"
+    );
+    let heard_at_b = rig.b.listen(Duration::from_millis(200)).await;
+    assert!(
+        heard_at_b.media.is_empty(),
+        "a source no check validated never reaches B after validation either, B heard {}",
+        heard_at_b.media.len()
+    );
+    assert_eq!(rig.engine.bridge.latched_source(near_endpoint(&rig)), None);
+    let heard = rig.a.listen(Duration::from_millis(100)).await;
+    assert!(
+        !heard.media.is_empty(),
+        "the validated caller still hears B"
+    );
+}
+
+/// A later nomination of an SDES bridge party moves its ingress and its egress only on a frame its own
+/// key authenticates: a forged frame and a replay of one the path already carried move nothing, and
+/// A's next genuine frame does (`Authenticated`, docs/security-and-nat.md §4 layer 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_caller_on_the_bridge_moves_only_on_a_probe_its_key_authenticates() {
+    let (rig, near, credentials) =
+        sdes_offerer_rig("move-sdes-bridge-probe", ProfileFlags::default()).await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    assert_moves_only_on_an_authenticated_probe(rig, near, credentials, "the bridge's key").await;
+}
+
+/// The nomination that moved a bridge party, replayed from another source, moves nothing, and the
+/// new source's frames are dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_check_does_not_move_an_sdes_bridge_party() {
+    let (mut rig, near, (username, pwd)) =
+        sdes_offerer_rig("move-sdes-bridge-replay", ProfileFlags::default()).await;
+    assert_heard_both_ways(&mut rig, "before the move").await;
+    let moved = Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 5), 0))
+            .await
+            .expect("bind moved"),
+    );
+    nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 11).await;
+    let _ = rig.a.listen(Duration::from_millis(100)).await;
+    rig.a.socket = moved.clone();
+    assert_moved_only_once_settled(&mut rig, "the bridge's key").await;
+    let (_, on_path) = near_path(&rig);
+    let replayer = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 6), 0))
+        .await
+        .expect("bind replayer");
+    nominate(&replayer, near, &username, &pwd, 0x7F00_00FF, 11).await;
+    let mut frames = Vec::new();
+    for _ in 0..3 {
+        let packet = g711_rtp(0, rig.a.next_sequence, rig.a.ssrc, LOUD);
+        rig.a.next_sequence = rig.a.next_sequence.wrapping_add(1);
+        frames.push(rig.a.seal(&packet));
+    }
+    assert_not_moved_by(&mut rig, &replayer, &frames, "a replayed nomination").await;
+    assert_eq!(near_path(&rig).1, on_path);
+    assert_heard_both_ways(&mut rig, "on the moved pair").await;
+}
+
+/// A caller that runs no ICE keeps the exact signalled-source gate and its latch: the fix changes
+/// nothing for a leg no check gates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_ice_sdes_caller_keeps_the_exact_source_gate() {
+    let mut rig = srtp_offerer_rig().await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    let near = near_endpoint(&rig);
+    let signalled = rig.a.socket.local_addr().expect("A's address").ip();
+    assert_eq!(
+        rig.engine.bridge.accepted_source(near),
+        Some(siphon_rtp_datapath::SourceFilter::Exact(signalled))
+    );
+    rig.warm_up().await;
+    let engine = rig.a.engine;
+    assert_stranger_dropped(&mut rig, engine, true).await;
+}
+
+// ---- Hold, renegotiation and a far ICE party on the SDES bridge ----
+
+/// A second nomination's hold-down (`ICE_MOVE_HOLD_DOWN_MICROS`) in the loopback datapath's 20 ms ticks.
+fn past_the_hold_down(rig: &Rig) {
+    rig.engine
+        .datapath()
+        .advance_clock(siphon_rtp_datapath::ICE_MOVE_HOLD_DOWN_MICROS / 20_000 + 1);
+}
+
+/// A socket bound at a loopback address no party of the call uses.
+async fn moved_socket(last_octet: u8) -> Arc<UdpSocket> {
+    Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, last_octet), 0))
+            .await
+            .expect("bind moved"),
+    )
+}
+
+/// Holding an SDES bridge call in the userspace actor (a WS split) keeps both legs on the pair their
+/// check validated, a nomination made while held moves the held leg under the same rule as on the
+/// bridge, and the release puts the flows back on the pair. Both parties run ICE, so a hold that
+/// installed the actor's gate as signalled would leave the NATed parties unheard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_sdes_bridge_follows_the_validated_pair_and_a_later_nomination() {
+    let (mut rig, near, (username, pwd), far) =
+        sdes_offerer_rig_with("nat-sdes-held", ProfileFlags::default(), true, true).await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    assert!(far.is_some(), "the callee runs ICE too");
+    assert_heard_both_ways(&mut rig, "on the bridge").await;
+
+    rig.hold().await.expect("held");
+    assert_eq!(rig.kind(), PipelineKind::SrtpOffererMedia);
+    assert_heard_both_ways(&mut rig, "held, on the validated pairs").await;
+    assert_stranger_dropped(&mut rig, near, true).await;
+
+    let moved = moved_socket(5).await;
+    nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 12).await;
+    let _ = rig.a.listen(Duration::from_millis(100)).await;
+    rig.a.socket = moved;
+    assert_moved_only_once_settled(&mut rig, "the held leg's key").await;
+    assert_heard_both_ways(&mut rig, "held, after a later nomination").await;
+
+    rig.release().await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    assert_heard_both_ways(&mut rig, "released, on the pair it was moved to").await;
+    assert_stranger_dropped(&mut rig, near, true).await;
+    assert_eq!(
+        rig.engine.bridge.latched_source(near_endpoint(&rig)),
+        None,
+        "a release never latches an ICE leg"
+    );
+    // The bridge follows the next nomination again.
+    past_the_hold_down(&rig);
+    let moved_again = moved_socket(6).await;
+    nominate(&moved_again, near, &username, &pwd, 0x7F00_01FF, 13).await;
+    let _ = rig.a.listen(Duration::from_millis(100)).await;
+    rig.a.socket = moved_again;
+    assert_moved_only_once_settled(&mut rig, "the released bridge's key").await;
+    assert_heard_both_ways(&mut rig, "released, after a later nomination").await;
+}
+
+/// The callee of an SDES bridge runs ICE too: the plain party of a crypto bridge moves on the ICE rule
+/// (a fresh nominating check), and what the caller sends reaches it where it moved to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_natted_ice_callee_of_an_sdes_bridge_is_heard_and_followed_when_it_moves() {
+    let (mut rig, _, _, far) =
+        sdes_offerer_rig_with("nat-sdes-far-ice", ProfileFlags::default(), true, true).await;
+    let (far_engine, (username, pwd)) = far.expect("the callee runs ICE");
+    assert_heard_both_ways(&mut rig, "both parties on ICE").await;
+    let moved = moved_socket(6).await;
+    nominate(&moved, far_engine, &username, &pwd, 0x7F00_00FF, 14).await;
+    let _ = rig.b.listen(Duration::from_millis(100)).await;
+    rig.b.socket = moved;
+    settle(&rig).await;
+    // The bridge's reply and B's own media both follow the nominated pair.
+    assert_heard_both_ways(&mut rig, "after the callee moved").await;
+}
+
+/// Answering the call again (the far party re-sends its answer) rebuilds the bridge's flows: the NATed
+/// caller is still followed, a stranger is still dropped and a later nomination is still taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reanswered_sdes_bridge_keeps_following_its_ice_caller() {
+    let (mut rig, near, credentials) =
+        sdes_offerer_rig("nat-sdes-reanswer", ProfileFlags::default()).await;
+    assert_heard_both_ways(&mut rig, "before the re-answer").await;
+    let addr_b = rig.b.socket.local_addr().expect("B's address");
+    answer_from_b(
+        &rig.engine,
+        rig.call_id,
+        sdp_for(addr_b, true),
+        ProfileFlags::default(),
+    )
+    .await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    assert_heard_both_ways(&mut rig, "after the re-answer").await;
+    assert_stranger_dropped(&mut rig, near, true).await;
+    assert_moves_only_on_an_authenticated_probe(rig, near, credentials, "the bridge's key").await;
+}
+
+/// A re-offer that re-keys the caller (a new SDES key, the same ICE session) and is answered again:
+/// the flows are rebuilt under the new keys and still follow the validated pair, drop a stranger and
+/// take a later nomination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rekeyed_sdes_bridge_keeps_following_its_ice_caller() {
+    let (mut rig, near, credentials) =
+        sdes_offerer_rig("nat-sdes-rekey", ProfileFlags::default()).await;
+    assert_heard_both_ways(&mut rig, "before the re-key").await;
+    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
+    let addr_a = rig.a.socket.local_addr().expect("A's address");
+    let addr_b = rig.b.socket.local_addr().expect("B's address");
+    let new_key = sdes_key();
+    let result = reoffer_from(
+        &rig.engine,
+        rig.call_id,
+        "a",
+        natted(
+            &sdes_offerer_sdp(signalled, &new_key),
+            A_UFRAG,
+            A_PWD,
+            signalled,
+            addr_a,
+        ),
+        plain_far_leg(),
+    )
+    .await;
+    assert!(
+        matches!(result, CmdResult::Ok { .. }),
+        "re-offer: {result:?}"
+    );
+    let answered = answer_from_b(
+        &rig.engine,
+        rig.call_id,
+        sdp_for(addr_b, true),
+        ProfileFlags::default(),
+    )
+    .await;
+    let engine_key = *answered.crypto.first().expect("engine key toward A");
+    rig.a.leg = Some(SecureLeg::new(&new_key.key, &engine_key.key));
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    assert_heard_both_ways(&mut rig, "after the re-key").await;
+    assert_stranger_dropped(&mut rig, near, true).await;
+    assert_moves_only_on_an_authenticated_probe(rig, near, credentials, "the new key").await;
+}
+
+/// An ICE restart (new credentials in a re-offer, RFC 8445 §9): the pair the old session validated keeps
+/// carrying the call until the new session nominates one, nothing opens for a stranger in between, and
+/// the new session's nomination then moves the party as a later nomination does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ice_restart_on_the_sdes_bridge_keeps_the_old_pair_until_the_new_session_nominates() {
+    let (mut rig, near, _) = sdes_offerer_rig("nat-sdes-restart", ProfileFlags::default()).await;
+    assert_heard_both_ways(&mut rig, "before the restart").await;
+    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
+    let addr_a = rig.a.socket.local_addr().expect("A's address");
+    let addr_b = rig.b.socket.local_addr().expect("B's address");
+    // The restart keeps A's SDES key: only its ICE credentials change.
+    let key_a = sdes_key();
+    let restarted = "CCCCCC";
+    let restarted_pwd = "cpasswordcpasswordcpas";
+    let result = reoffer_from(
+        &rig.engine,
+        rig.call_id,
+        "a",
+        natted(
+            &sdes_offerer_sdp(signalled, &key_a),
+            restarted,
+            restarted_pwd,
+            signalled,
+            addr_a,
+        ),
+        plain_far_leg(),
+    )
+    .await;
+    assert!(
+        matches!(result, CmdResult::Ok { .. }),
+        "re-offer: {result:?}"
+    );
+    let answered = answer_from_b(
+        &rig.engine,
+        rig.call_id,
+        sdp_for(addr_b, true),
+        ProfileFlags::default(),
+    )
+    .await;
+    let engine_key = *answered.crypto.first().expect("engine key toward A");
+    rig.a.leg = Some(SecureLeg::new(&key_a.key, &engine_key.key));
+    // Until the new session nominates, the old pair carries both ways and a stranger gets nothing.
+    assert_heard_both_ways(&mut rig, "during the restart, on the old pair").await;
+    assert_stranger_dropped(&mut rig, near, true).await;
+    // The new session's nomination from a new socket moves the party.
+    let username = format!(
+        "{}:{restarted}",
+        answered.ice_ufrag.clone().expect("engine ufrag")
+    );
+    let pwd = answered.ice_pwd.clone().expect("engine pwd");
+    // A fresh session's first nomination is taken as the session's pair (nothing of it to replay), so
+    // the path is the new socket once the check is answered.
+    let moved = moved_socket(5).await;
+    let moved_addr = moved.local_addr().expect("moved address");
+    nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 21).await;
+    let _ = rig.a.listen(Duration::from_millis(100)).await;
+    rig.a.socket = moved;
+    settle(&rig).await;
+    assert_eq!(near_path(&rig).1, Some(moved_addr));
+    assert_heard_both_ways(&mut rig, "after the new session nominated").await;
+    assert_stranger_dropped(&mut rig, near, true).await;
+}
+
+// ---- ICE taken off a held SDES bridge call ----
+
+/// Taking ICE off a leg of a held call (a re-answer that clears it) narrows the parked bridge flows to
+/// the signalled address and remembers it, so a release that finds the actor gone rebuilds them closed.
+/// State-level: the hold record is what the release registers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disarming_ice_on_a_held_sdes_bridge_narrows_its_parked_flows() {
+    let (rig, _, _) = sdes_offerer_rig("nat-sdes-held-disarm", ProfileFlags::default()).await;
+    rig.hold().await.expect("held");
+    let near = near_endpoint(&rig);
+    let open = |rig: &Rig| {
+        rig.engine
+            .calls
+            .get(rig.call_id)
+            .and_then(|call| {
+                call.secure_hold.as_ref().map(|hold| {
+                    hold.plans
+                        .iter()
+                        .find(|plan| plan.endpoint == near)
+                        .map(|plan| plan.accepted_source)
+                })
+            })
+            .flatten()
+    };
+    assert_eq!(open(&rig), Some(siphon_rtp_datapath::SourceFilter::Any));
+    rig.engine.disarm_ice(rig.call_id, near);
+    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
+    assert_eq!(
+        open(&rig),
+        Some(siphon_rtp_datapath::SourceFilter::Exact(signalled.ip())),
+        "the parked plan is gated on the signalled address"
+    );
+    let remembered = rig
+        .engine
+        .calls
+        .get(rig.call_id)
+        .and_then(|call| call.secure_hold.as_ref().map(|hold| hold.narrowed.clone()))
+        .expect("hold");
+    assert_eq!(remembered.len(), 1);
+}
+
+/// A held call whose answer failed gets its actor back (`restore_held_actor`) with the gate it had; an
+/// ICE leg of it that was disarmed meanwhile starts on the narrowed one, so a stranger holding A's key
+/// is refused by the actor and not relayed to B. Red when the rebuilt actor keeps the open gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_actor_rebuilt_after_a_failed_answer_does_not_keep_an_open_ice_gate() {
+    // No check has validated a pair, so the actor has not narrowed its gate to one: its ICE gate is open.
+    let (mut rig, near, _) =
+        sdes_offerer_rig_validating("nat-sdes-held-rebuild", ProfileFlags::default(), false).await;
+    rig.hold().await.expect("held");
+    // The answer stops the actor, then its install fails: ICE was taken off the near leg on the way.
+    rig.engine.carry_held_actor(rig.call_id).await;
+    rig.engine.disarm_ice(rig.call_id, near_endpoint(&rig));
+    rig.engine
+        .rebuild_held_actor(rig.call_id)
+        .await
+        .expect("the held actor is rebuilt");
+    for _ in 0..40 {
+        if rig.engine.media.is_media_call(rig.call_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        rig.engine.media.is_media_call(rig.call_id),
+        "the held call has an actor again"
+    );
+    assert_stranger_dropped(&mut rig, near, true).await;
+}
+
+/// ICE put back on an endpoint of a held call that a re-answer had taken it off (the answer is stood in
+/// for by `disarm_ice` and `set_ice`, which is what it does to the datapath): the narrowing the disarm
+/// wrote is no longer the gate, the datapath's layer-4 gate is. After the release the NATed caller is
+/// heard on the pair its new check validated and a stranger is still dropped.
+fn rearm(rig: &Rig, endpoint: EndpointId, username: &str, pwd: &str) {
+    let local_ufrag = username.split(':').next().unwrap_or_default().to_owned();
+    rig.engine.datapath().set_ice(
+        endpoint,
+        Some(siphon_rtp_datapath::IceConfig {
+            local_ufrag,
+            local_pwd: pwd.to_owned(),
+        }),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_sdes_bridge_whose_ice_was_taken_off_and_put_back_releases_open_to_its_pair() {
+    let (mut rig, near, (username, pwd)) =
+        sdes_offerer_rig("nat-sdes-held-rearm", ProfileFlags::default()).await;
+    assert_heard_both_ways(&mut rig, "on the bridge").await;
+    rig.hold().await.expect("held");
+    let endpoint = near_endpoint(&rig);
+    rig.engine.disarm_ice(rig.call_id, endpoint);
+    rearm(&rig, endpoint, &username, &pwd);
+    nominate(&rig.a.socket, near, &username, &pwd, 0x7E00_00FF, 30).await;
+    settle(&rig).await;
+    rig.release().await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    assert_heard_both_ways(&mut rig, "released, ICE back on").await;
+    assert_stranger_dropped(&mut rig, near, true).await;
+}
+
+/// The rebuild variant: the held actor rebuilt after a failed answer keeps the gate it had when ICE is on
+/// its endpoint again, so the caller whose check validated a pair is not refused by a narrowed gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_actor_rebuilt_with_ice_back_on_its_leg_admits_the_validated_pair() {
+    let (mut rig, near, (username, pwd)) = sdes_offerer_rig_validating(
+        "nat-sdes-held-rebuild-rearm",
+        ProfileFlags::default(),
+        false,
+    )
+    .await;
+    rig.hold().await.expect("held");
+    rig.engine.carry_held_actor(rig.call_id).await;
+    let endpoint = near_endpoint(&rig);
+    rig.engine.disarm_ice(rig.call_id, endpoint);
+    rearm(&rig, endpoint, &username, &pwd);
+    nominate(&rig.a.socket, near, &username, &pwd, 0x7E00_00FF, 31).await;
+    settle(&rig).await;
+    rig.engine
+        .rebuild_held_actor(rig.call_id)
+        .await
+        .expect("the held actor is rebuilt");
+    let _ = rig.b.listen(Duration::from_millis(100)).await;
+    let mut heard = 0;
+    for _ in 0..20 {
+        rig.a.send_frame(LOUD, 0).await;
+        heard += rig.b.listen(Duration::from_millis(20)).await.media.len();
+    }
+    assert!(heard >= 10, "the validated caller reaches B, {heard} of 20");
+    assert_stranger_dropped(&mut rig, near, true).await;
 }
