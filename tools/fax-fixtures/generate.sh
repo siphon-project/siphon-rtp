@@ -23,16 +23,19 @@ for page in 1 2; do
     append="-append"
 done
 
-# case name, T38FaxVersion, ECM, receiver compressions (T30_SUPPORT_*: 0x02 MH, 0x04 MR, 0x08 MMR)
+# case name, T38FaxVersion, ECM, receiver compressions (T30_SUPPORT_*: 0x02 MH, 0x04 MR, 0x08 MMR),
+# ECM frames lost on the way to the receiver (FRAME:TIMES, see t38_session.c; - for none)
 cases="
-v0-ecm      0 1 0x0e
-v0-no-ecm   0 0 0x06
-v2-ecm      2 1 0x0e
-v2-no-ecm   2 0 0x06
-v2-ecm-mh   2 1 0x02
+v0-ecm      0 1 0x0e -
+v0-no-ecm   0 0 0x06 -
+v2-ecm      2 1 0x0e -
+v2-no-ecm   2 0 0x06 -
+v2-ecm-mh   2 1 0x02 -
+v2-ecm-ppr  2 1 0x0e 0:1,5:1,255:1
+v2-ecm-ctc  2 1 0x0e 3:5
 "
 
-echo "$cases" | while read -r name version ecm compressions; do
+echo "$cases" | while read -r name version ecm compressions losses; do
     [ -n "$name" ] || continue
     dir="$out/$name"
     rm -rf "$dir"
@@ -42,12 +45,16 @@ echo "$cases" | while read -r name version ecm compressions; do
     # (HostComputer). The clock is frozen here and run.sh fixes the host name, so a rerun writes
     # byte-identical files. T.30 timing runs off the session's sample clock, not the wall clock.
     # Modems 0x07 = V.17, V.29 and V.27ter, so the session trains at the top rate (V.17 14400).
-    faketime "2026-01-01 00:00:00" t38_session --version "$version" --ecm "$ecm" \
+    lose=""
+    [ "$losses" = "-" ] || lose="--lose-fcd $losses"
+    # shellcheck disable=SC2086 # $lose is either empty or one option and its argument.
+    faketime -f "2026-01-01 00:00:00" t38_session --version "$version" --ecm "$ecm" \
         --rx-compressions "$compressions" --modems 0x07 \
         --tx-file "$out/source.tif" --rx-file "$dir/received.tif" \
-        --log "$dir/ifp.log" --stats "$work/$name-stats.json"
+        --log "$dir/ifp.log" --stats "$work/$name-stats.json" $lose
     # Redundancy depth 2: each datagram also carries the two previous IFP packets. The pcap is only
-    # our UDPTL framing around spandsp's packets, so it is checked here and not kept.
+    # our UDPTL framing around spandsp's packets, so it is checked here and not kept. It holds what
+    # each side sent, lost packets included, as a capture next to the sender would.
     python3 -I /fixtures/udptl_pcap.py "$dir/ifp.log" 2 "$work/$name.pcap"
     python3 -I /fixtures/check_pcap.py "$dir/ifp.log" "$work/$name.pcap" "$version" \
         "$dir/t30-frames.tsv"
@@ -61,7 +68,7 @@ echo "$cases" | while read -r name version ecm compressions; do
         index=$((index + 1))
     done
     python3 -I /fixtures/manifest.py write "$dir" "$work/$name-stats.json" \
-        "$name" "$version" "$ecm" "$compressions" 2
+        "$name" "$version" "$ecm" "$compressions" 2 "$losses"
 done
 
 echo "fixtures written to $out"

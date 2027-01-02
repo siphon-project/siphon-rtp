@@ -4,7 +4,8 @@
 //! - [`capabilities`]: the DIS, DTC and DCS bit field of Table 2;
 //! - [`ident`]: CSI, TSI and the other 20-digit identifications;
 //! - [`ecm`]: the error correction mode frames of Annex A and T.4 Annex A;
-//! - [`receiver`]: the called terminal's procedure, as a sans-I/O state machine.
+//! - [`receiver`]: the called terminal's procedure, with and without error correction mode, as a
+//!   sans-I/O state machine.
 //!
 //! The parsers take frames off the network: they never panic and borrow from the frame.
 //!
@@ -13,6 +14,7 @@
 //! transmission order, so they read as written; numbers and characters are sent least significant bit
 //! first, so on T.38 each of those octets is bit-reversed. Each module says which applies.
 
+mod block;
 pub mod capabilities;
 pub mod ecm;
 pub mod frame;
@@ -25,7 +27,8 @@ pub use capabilities::{Capabilities, CapabilitiesBuilder, ModemCapability, Signa
 pub use ecm::{FcdFrame, PartialPageRequest, PartialPageSignal, PostMessage};
 pub use frame::{Fcf, Frame};
 pub use receiver::{
-    FailReason, ImageData, Negotiated, Output, PageQuality, Receiver, ReceiverConfig, ReceiverEvent,
+    Coding, FailReason, ImageData, Negotiated, Output, PageQuality, Receiver, ReceiverConfig,
+    ReceiverEvent,
 };
 
 /// Why a T.30 frame or one of its information fields is malformed.

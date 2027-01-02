@@ -12,6 +12,9 @@ t38UDPNoEC form.
 Addresses are from the RFC 5737 documentation ranges: the caller (side A) is 192.0.2.10:40000, the
 answerer (side B) 198.51.100.20:40002.
 
+A packet the log marks as lost on the way (side "a") is written as A sent it: the pcap is a capture
+next to each sender.
+
 Usage: python3 -I udptl_pcap.py IFP_LOG DEPTH OUTPUT_PCAP
 """
 
@@ -82,6 +85,7 @@ def main():
         pcap.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
         for identification, line in enumerate(log):
             samples, side, sequence, ifp_hex = line.split()
+            side = side.upper()
             ifp = bytes.fromhex(ifp_hex)
             if last[side] is not None and last[side][0] == sequence:
                 # A repeat of the previous packet: the identical datagram again.
