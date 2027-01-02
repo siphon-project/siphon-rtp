@@ -103,6 +103,24 @@ impl SendingTerminal {
         self.schedule(now);
     }
 
+    /// End the session now: whatever has not gone out is dropped, a high-speed signal in progress
+    /// ends with `no-signal`, and DCN follows (unless nothing was sent yet), then
+    /// [`TransmitterEvent::Failed`] with [`FailReason::Stopped`](crate::t30::FailReason::Stopped).
+    pub fn stop(&mut self, now: Millis) {
+        if self.transmitter.is_done() {
+            return;
+        }
+        self.link.abandon(now);
+        self.transmitter.stop(now);
+        self.schedule(now);
+    }
+
+    /// What the latest DCS (or CTC) selected, once one has gone out.
+    #[must_use]
+    pub fn negotiated(&self) -> Option<&Negotiated> {
+        self.transmitter.negotiated()
+    }
+
     /// Take one datagram from the peer. Events wait in [`Self::poll_event`].
     ///
     /// # Errors
@@ -266,7 +284,7 @@ impl SendingTerminal {
 
     fn session_event(&mut self, event: TransmitterEvent, now: Millis) {
         match &event {
-            TransmitterEvent::Negotiated(negotiated) => self.negotiated(negotiated),
+            TransmitterEvent::Negotiated(negotiated) => self.renegotiated(negotiated),
             // The session is over: a tone still on goes off (T1 ran out while calling).
             TransmitterEvent::Completed { .. } | TransmitterEvent::Failed { .. } => {
                 self.waiting = None;
@@ -278,7 +296,7 @@ impl SendingTerminal {
     }
 
     /// A page coded for an earlier negotiation is no use after one that changed the coding.
-    fn negotiated(&mut self, negotiated: &Negotiated) {
+    fn renegotiated(&mut self, negotiated: &Negotiated) {
         let coding = Some((negotiated.coding, negotiated.fine));
         if self.coding != coding {
             self.coding = coding;
@@ -792,5 +810,52 @@ mod tests {
         assert!(call.terminal.poll_event().is_none());
         assert_eq!(call.terminal.malformed_packets(), 0);
         assert_eq!(call.terminal.invalid_frames(), 0);
+    }
+
+    #[test]
+    fn stop_mid_page_ends_the_page_at_once_and_sends_dcn() {
+        let mut call = called(false);
+        call.run(12_000);
+        call.answer(&[(Fcf::Cfr, &[])]);
+        call.run(15_000);
+        assert_eq!(call.events.last(), Some(&SendingEvent::PageWanted(1)));
+        // 100 000 octets take 55 s at 14 400 bit/s.
+        assert!(call.terminal.supply_page(1, &[0x55; 100_000], call.now));
+        call.run(call.now + 2_000);
+        let stopped = call.now;
+        let page_sent = call.non_ecm_data().len();
+        assert!(page_sent > 0 && page_sent < 100_000);
+        call.terminal.stop(stopped);
+        call.run(stopped + 10_000);
+        assert_eq!(
+            call.non_ecm_data().len(),
+            page_sent,
+            "the rest of the page is dropped"
+        );
+        assert!(call.indicators(Indicator::NoSignal).contains(&stopped));
+        assert_eq!(call.fcfs().last(), Some(&Fcf::Dcn));
+        assert_eq!(
+            call.events.last(),
+            Some(&SendingEvent::Session(TransmitterEvent::Failed {
+                reason: FailReason::Stopped,
+                pages: 0,
+            }))
+        );
+        assert!(call.terminal.is_done());
+        let sent = call.sent.len();
+        call.terminal.stop(call.now);
+        call.run(call.now + 10_000);
+        assert_eq!(call.sent.len(), sent, "a second stop sends nothing");
+    }
+
+    #[test]
+    fn the_negotiation_is_readable_once_the_dcs_went_out() {
+        let mut call = called(false);
+        assert_eq!(call.terminal.negotiated(), None);
+        call.run(12_000);
+        assert_eq!(
+            call.terminal.negotiated().map(|negotiated| negotiated.rate),
+            Some(crate::t30::SignallingRate::V17At14400)
+        );
     }
 }

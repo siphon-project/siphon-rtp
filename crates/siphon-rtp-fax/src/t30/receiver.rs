@@ -25,7 +25,9 @@ use super::capabilities::{
 use super::ecm::{self, FcdFrame, PartialPageSignal, PostMessage as BlockEnd, MAX_FCD_DATA};
 use super::frame::{Fcf, Frame};
 use super::ident;
-use super::session::{dcs_scan_line_ms, frame_octets, offers};
+use super::session::{
+    capped_modems, dcs_scan_line_ms, frame_octets, offers, within_cap, LOWEST_BIT_RATE,
+};
 pub use super::session::{Coding, FailReason, Millis, Negotiated, T1, T2, T4};
 use super::T30Error;
 
@@ -140,6 +142,9 @@ pub struct ReceiverConfig {
     pub t38: bool,
     /// Answer with CED before the first DIS.
     pub send_ced: bool,
+    /// The fastest rate to receive at, in bit/s; `None` for every rate `modems` has. A cap that falls
+    /// between two rates of one modem allows the slower.
+    pub max_bit_rate: Option<u32>,
 }
 
 impl Default for ReceiverConfig {
@@ -153,6 +158,7 @@ impl Default for ReceiverConfig {
             t6: true,
             t38: true,
             send_ced: true,
+            max_bit_rate: None,
         }
     }
 }
@@ -257,6 +263,8 @@ pub struct Receiver {
     confirmed: u32,
     /// Present when ECM is offered.
     ecm: Option<EcmReceive>,
+    /// What the latest accepted DCS selected.
+    negotiated: Option<Negotiated>,
     outputs: VecDeque<Output>,
 }
 
@@ -292,8 +300,12 @@ impl Receiver {
     /// A receiver that has not answered yet.
     ///
     /// # Errors
-    /// [`T30Error::IdentCharacter`] or [`T30Error::IdentTooLong`] for an unusable local ident.
+    /// [`T30Error::IdentCharacter`] or [`T30Error::IdentTooLong`] for an unusable local ident,
+    /// [`T30Error::RateCap`] for a rate cap below 2400 bit/s.
     pub fn new(config: ReceiverConfig) -> Result<Self, T30Error> {
+        if let Some(cap) = config.max_bit_rate.filter(|&cap| cap < LOWEST_BIT_RATE) {
+            return Err(T30Error::RateCap(cap));
+        }
         let mut identification = Vec::with_capacity(2);
         if !config.local_ident.is_empty() {
             let mut csi = Vec::with_capacity(ident::IDENT_OCTETS);
@@ -301,7 +313,7 @@ impl Receiver {
             identification.push(frame_octets(false, Fcf::Csi, &csi));
         }
         let mut dis = CapabilitiesBuilder::new();
-        dis.modem_capability(config.modems);
+        dis.modem_capability(capped_modems(config.modems, config.max_bit_rate));
         // Bits below 128 are always in range, so these cannot fail.
         let _ = dis.set(bits::T38, config.t38);
         let _ = dis.set(bits::RECEIVER, true);
@@ -342,6 +354,7 @@ impl Receiver {
             page: 0,
             confirmed: 0,
             ecm,
+            negotiated: None,
             outputs: VecDeque::new(),
         })
     }
@@ -361,6 +374,23 @@ impl Receiver {
     #[must_use]
     pub fn is_done(&self) -> bool {
         self.state == State::Done
+    }
+
+    /// What the latest accepted DCS selected, once one has arrived.
+    #[must_use]
+    pub fn negotiated(&self) -> Option<&Negotiated> {
+        self.negotiated.as_ref()
+    }
+
+    /// End the session now: DCN (T.30 §5.3.6.1.8 item 1, phase E) unless nothing was sent yet, then
+    /// [`ReceiverEvent::Failed`] with [`FailReason::Stopped`]. Nothing after it is answered.
+    pub fn stop(&mut self, now: Millis) {
+        self.clock = now;
+        match self.state {
+            State::Done => {}
+            State::Idle => self.fail(FailReason::Stopped, false),
+            _ => self.fail(FailReason::Stopped, true),
+        }
     }
 
     /// Answer the call: silence, CED, then CSI and DIS (T.30 §4.1.1, §5.2). Without CED the
@@ -520,7 +550,9 @@ impl Receiver {
         match self.state {
             State::ReceivingTraining(rate, run) => {
                 let needed = u64::from(rate.bit_rate()) * TCF_ZERO_RUN / 1_000;
-                if run.longest >= needed {
+                // Above the cap the training is refused however good it is: FTT makes the
+                // transmitter retrain slower (T.30 §5.3.6.1.4 item 2).
+                if run.longest >= needed && within_cap(self.config.max_bit_rate, rate) {
                     self.send(vec![frame_octets(true, Fcf::Cfr, &[])]);
                     self.state = State::AwaitPage;
                 } else {
@@ -596,6 +628,7 @@ impl Receiver {
                 }
                 self.state = State::AwaitTraining(negotiated.rate);
                 self.deadline = Some(now + T2);
+                self.negotiated = Some(negotiated.clone());
                 self.outputs
                     .push_back(Output::Event(ReceiverEvent::Negotiated(negotiated)));
             }
@@ -2043,5 +2076,138 @@ mod tests {
             assert!(offers(ModemCapability::V27terV29AndV17, rate));
             assert!(!offers(ModemCapability::Other(0b1110), rate));
         }
+    }
+
+    /// A DCS FIF like the fixtures' (fine, MR, 215 mm, unlimited length, 0 ms) at `rate`.
+    fn dcs_at(rate: SignallingRate) -> Vec<u8> {
+        let mut dcs = CapabilitiesBuilder::new();
+        dcs.signalling_rate(rate);
+        let _ = dcs.set(bits::RECEIVER, true);
+        let _ = dcs.set(bits::FINE, true);
+        let _ = dcs.set(bits::TWO_DIMENSIONAL, true);
+        let _ = dcs.set_field(bits::RECORDING_LENGTH, 2, 0b01);
+        let _ = dcs.set_field(bits::MINIMUM_SCAN_LINE_TIME, 3, 0b111);
+        let mut fif = Vec::new();
+        dcs.encode(&mut fif);
+        fif
+    }
+
+    /// A receiver capped at `max_bit_rate` that has answered and sent its DIS.
+    fn capped(max_bit_rate: u32) -> Harness {
+        let mut harness = Harness::new(ReceiverConfig {
+            send_ced: false,
+            max_bit_rate: Some(max_bit_rate),
+            ..ReceiverConfig::default()
+        });
+        harness.receiver.start(0);
+        harness.drain();
+        harness
+    }
+
+    /// DCS at `rate` and a perfect training check at it; the response's FCF.
+    fn train_at(harness: &mut Harness, rate: SignallingRate) -> Fcf {
+        harness.frame(Fcf::Dcs, true, &dcs_at(rate));
+        let octets = usize::try_from(rate.bit_rate() * 3 / 2 / 8).unwrap();
+        assert_eq!(harness.image(&vec![0; octets]), ImageData::Training);
+        harness.image_end();
+        harness.last_fcfs()[0]
+    }
+
+    #[test]
+    fn a_rate_cap_below_2400_is_refused() {
+        let config = ReceiverConfig {
+            max_bit_rate: Some(1_200),
+            ..ReceiverConfig::default()
+        };
+        assert_eq!(Receiver::new(config).unwrap_err(), T30Error::RateCap(1_200));
+    }
+
+    #[test]
+    fn the_dis_offers_the_smallest_modem_class_that_reaches_the_cap() {
+        for (cap, modems) in [
+            (14_400, ModemCapability::V27terV29AndV17),
+            (12_000, ModemCapability::V27terV29AndV17),
+            (9_600, ModemCapability::V27terAndV29),
+            (7_200, ModemCapability::V27terAndV29),
+            (4_800, ModemCapability::V27ter),
+            (2_400, ModemCapability::V27terFallback),
+        ] {
+            let harness = capped(cap);
+            let dis = harness
+                .sent
+                .last()
+                .unwrap()
+                .iter()
+                .map(|octets| Frame::parse(octets).unwrap())
+                .find(|frame| frame.fcf == Fcf::Dis)
+                .map(|frame| frame.fif.to_vec())
+                .unwrap();
+            assert_eq!(
+                Capabilities::parse(&dis).unwrap().modem_capability(),
+                Some(modems),
+                "cap {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_perfect_training_above_the_cap_gets_ftt_and_one_within_it_cfr() {
+        let mut harness = capped(12_000);
+        assert_eq!(train_at(&mut harness, SignallingRate::V17At14400), Fcf::Ftt);
+        assert!(harness
+            .events
+            .contains(&ReceiverEvent::TrainingFailed(SignallingRate::V17At14400)));
+        assert_eq!(train_at(&mut harness, SignallingRate::V17At12000), Fcf::Cfr);
+        assert_eq!(
+            harness
+                .receiver
+                .negotiated()
+                .map(|negotiated| negotiated.rate),
+            Some(SignallingRate::V17At12000)
+        );
+    }
+
+    #[test]
+    fn without_a_cap_every_offered_rate_trains() {
+        let mut harness = Harness::answered();
+        assert_eq!(harness.receiver.negotiated(), None);
+        assert_eq!(train_at(&mut harness, SignallingRate::V17At14400), Fcf::Cfr);
+    }
+
+    #[test]
+    fn stop_sends_dcn_and_fails_the_session_as_stopped() {
+        let mut harness = Harness::answered();
+        harness.train();
+        harness.receiver.stop(harness.now);
+        harness.drain();
+        assert_eq!(harness.last_fcfs(), [Fcf::Dcn]);
+        assert_eq!(
+            harness.events.last(),
+            Some(&ReceiverEvent::Failed {
+                reason: FailReason::Stopped,
+                pages: 0,
+            })
+        );
+        assert!(harness.receiver.is_done());
+        assert_eq!(harness.receiver.next_deadline(), None);
+        let bursts = harness.sent.len();
+        harness.receiver.stop(harness.now);
+        harness.frame(Fcf::Dcs, true, &FIXTURE_DCS);
+        assert_eq!(harness.sent.len(), bursts, "nothing answered after stop");
+    }
+
+    #[test]
+    fn stop_before_answering_sends_nothing() {
+        let mut harness = Harness::new(ReceiverConfig::default());
+        harness.receiver.stop(0);
+        harness.drain();
+        assert!(harness.sent.is_empty());
+        assert_eq!(
+            harness.events,
+            [ReceiverEvent::Failed {
+                reason: FailReason::Stopped,
+                pages: 0,
+            }]
+        );
     }
 }

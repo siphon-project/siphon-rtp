@@ -84,4 +84,7 @@ pub enum T30Error {
     /// A block frame count outside 1 to 256.
     #[error("{0} frames in a block, expected 1 to 256")]
     BlockFrames(u16),
+    /// A rate cap below 2400 bit/s, the lowest T.30 rate.
+    #[error("rate cap of {0} bit/s is below the lowest T.30 rate, 2400 bit/s")]
+    RateCap(u32),
 }

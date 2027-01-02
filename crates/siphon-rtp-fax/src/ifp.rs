@@ -253,6 +253,7 @@ impl<'a> DataFields<'a> {
 impl<'a> Iterator for DataFields<'a> {
     type Item = DataField<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;

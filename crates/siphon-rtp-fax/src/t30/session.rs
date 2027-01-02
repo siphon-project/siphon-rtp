@@ -68,6 +68,43 @@ pub enum FailReason {
     TrainingFailed,
     /// The receiver refused this page's copy quality (RTN) on every try.
     PageRejected(u32),
+    /// The caller stopped the session; DCN went out if the session had started.
+    Stopped,
+}
+
+impl FailReason {
+    /// A stable name for the reason, the same for every detail it carries: for logs and for a
+    /// control protocol to map onto its own vocabulary.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::T1Expired => "t1_expired",
+            Self::Timeout => "timeout",
+            Self::RemoteDisconnect => "remote_disconnect",
+            Self::Incompatible(_) => "incompatible",
+            Self::Unexpected(_) => "unexpected",
+            Self::TrainingFailed => "training_failed",
+            Self::PageRejected(_) => "page_rejected",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+impl std::fmt::Display for FailReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::T1Expired => formatter.write_str("the other terminal did not identify itself"),
+            Self::Timeout => formatter.write_str("no answer in time"),
+            Self::RemoteDisconnect => {
+                formatter.write_str("the other terminal disconnected before the end")
+            }
+            Self::Incompatible(detail) => write!(formatter, "incompatible: {detail}"),
+            Self::Unexpected(fcf) => write!(formatter, "unexpected signal {fcf:?}"),
+            Self::TrainingFailed => formatter.write_str("training failed at every rate"),
+            Self::PageRejected(page) => write!(formatter, "page {page} rejected on every try"),
+            Self::Stopped => formatter.write_str("stopped"),
+        }
+    }
 }
 
 /// A frame's octets: address, control, FCF and FIF, the X bit clear: the called terminal's frames
@@ -103,6 +140,44 @@ pub(crate) fn offers(modems: ModemCapability, rate: SignallingRate) -> bool {
         ModemCapability::V27terV29AndV17 => true,
         ModemCapability::Other(_) => false,
     }
+}
+
+/// The lowest rate T.30 has: a rate cap below it leaves nothing to send at.
+pub(crate) const LOWEST_BIT_RATE: u32 = 2_400;
+
+/// Whether `rate` is within the cap `max_bit_rate` (none is no cap).
+pub(crate) fn within_cap(max_bit_rate: Option<u32>, rate: SignallingRate) -> bool {
+    max_bit_rate.is_none_or(|cap| rate.bit_rate() <= cap)
+}
+
+/// The modems a receiver offering `modems` advertises under the cap `max_bit_rate`: the smallest
+/// class within `modems` that still reaches the fastest rate the cap allows. A DIS cannot say "V.17
+/// up to 12 000" (T.30 Table 2 bits 11 to 14 name modems, not rates), so a cap between two rates of
+/// one modem keeps the modem, and a faster DCS is answered FTT, which makes the transmitter step
+/// down (T.30 §5.3.6.1.4 item 2: FTT rejects the training and asks for a retrain).
+pub(crate) fn capped_modems(modems: ModemCapability, max_bit_rate: Option<u32>) -> ModemCapability {
+    let Some(fastest) = SignallingRate::ALL
+        .into_iter()
+        .find(|&rate| offers(modems, rate) && within_cap(max_bit_rate, rate))
+    else {
+        return modems;
+    };
+    [
+        ModemCapability::V27terFallback,
+        ModemCapability::V27ter,
+        ModemCapability::V27terAndV29,
+        ModemCapability::V27terV29AndV17,
+    ]
+    .into_iter()
+    .find(|&class| {
+        SignallingRate::ALL
+            .into_iter()
+            .all(|rate| !offers(class, rate) || offers(modems, rate))
+            && SignallingRate::ALL
+                .into_iter()
+                .any(|rate| offers(class, rate) && rate.bit_rate() >= fastest.bit_rate())
+    })
+    .unwrap_or(modems)
 }
 
 /// The minimum scan line time a DCS code (bits 21 to 23) selects, in ms; `None` for the codes Table 2
@@ -194,5 +269,71 @@ mod tests {
             );
             assert_eq!(dcs_scan_line_ms(dcs_scan_line_code(dis, true)), Some(fine));
         }
+    }
+
+    #[test]
+    fn every_fail_reason_has_a_stable_code_whatever_its_detail() {
+        for (reason, code) in [
+            (FailReason::T1Expired, "t1_expired"),
+            (FailReason::Timeout, "timeout"),
+            (FailReason::RemoteDisconnect, "remote_disconnect"),
+            (FailReason::Incompatible("a"), "incompatible"),
+            (FailReason::Incompatible("b"), "incompatible"),
+            (FailReason::Unexpected(Fcf::Pps), "unexpected"),
+            (FailReason::TrainingFailed, "training_failed"),
+            (FailReason::PageRejected(3), "page_rejected"),
+            (FailReason::Stopped, "stopped"),
+        ] {
+            assert_eq!(reason.code(), code, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_fail_reason_displays_its_detail() {
+        assert_eq!(
+            FailReason::Incompatible("no modem in common").to_string(),
+            "incompatible: no modem in common"
+        );
+        assert_eq!(
+            FailReason::PageRejected(2).to_string(),
+            "page 2 rejected on every try"
+        );
+        assert_eq!(
+            FailReason::Unexpected(Fcf::Pps).to_string(),
+            "unexpected signal Pps"
+        );
+        assert_eq!(FailReason::Stopped.to_string(), "stopped");
+    }
+
+    #[test]
+    fn a_cap_keeps_every_rate_at_or_below_it() {
+        assert!(within_cap(None, SignallingRate::V17At14400));
+        assert!(within_cap(Some(9_600), SignallingRate::V29At9600));
+        assert!(within_cap(Some(9_600), SignallingRate::V17At9600));
+        assert!(!within_cap(Some(9_599), SignallingRate::V29At9600));
+    }
+
+    #[test]
+    fn a_capped_dis_never_offers_a_modem_the_terminal_lacks() {
+        use ModemCapability as Modems;
+        // No cap, or a cap above every rate: the configured modems unchanged.
+        assert_eq!(capped_modems(Modems::V29, None), Modems::V29);
+        assert_eq!(
+            capped_modems(Modems::V27terAndV29, Some(14_400)),
+            Modems::V27terAndV29
+        );
+        // A V.29-only terminal has no class within it that adds V.27 ter: it stays V.29.
+        assert_eq!(capped_modems(Modems::V29, Some(7_200)), Modems::V29);
+        // A cap below every rate the modems have leaves them as they are; DCS rates above the cap
+        // are then refused by training.
+        assert_eq!(capped_modems(Modems::V29, Some(4_800)), Modems::V29);
+        assert_eq!(
+            capped_modems(Modems::Other(0b0010), Some(9_600)),
+            Modems::Other(0b0010)
+        );
+        assert_eq!(
+            capped_modems(Modems::V27terV29AndV17, Some(4_799)),
+            Modems::V27terFallback
+        );
     }
 }

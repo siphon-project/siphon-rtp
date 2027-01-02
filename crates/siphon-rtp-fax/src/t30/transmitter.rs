@@ -37,8 +37,8 @@ use super::frame::{Fcf, Frame};
 use super::ident;
 use super::send_block::{rcp_frame, SendBlock};
 use super::session::{
-    dcs_scan_line_code, dcs_scan_line_ms, frame_octets_with_x, offers, Coding, FailReason, Millis,
-    Negotiated, T1, T4, T5,
+    dcs_scan_line_code, dcs_scan_line_ms, frame_octets_with_x, offers, within_cap, Coding,
+    FailReason, Millis, Negotiated, LOWEST_BIT_RATE, T1, T4, T5,
 };
 use super::T30Error;
 
@@ -79,6 +79,8 @@ pub struct TransmitterConfig {
     pub t38: bool,
     /// Send the calling tone (CNG) until the DIS arrives (T.30 §4.1.2).
     pub send_cng: bool,
+    /// The fastest rate to send at, in bit/s; `None` for every rate both terminals have.
+    pub max_bit_rate: Option<u32>,
 }
 
 impl Default for TransmitterConfig {
@@ -93,6 +95,7 @@ impl Default for TransmitterConfig {
             mmr: true,
             t38: true,
             send_cng: true,
+            max_bit_rate: None,
         }
     }
 }
@@ -306,8 +309,12 @@ impl Transmitter {
     /// A transmitter that has not started.
     ///
     /// # Errors
-    /// [`T30Error::IdentCharacter`] or [`T30Error::IdentTooLong`] for an unusable local ident.
+    /// [`T30Error::IdentCharacter`] or [`T30Error::IdentTooLong`] for an unusable local ident,
+    /// [`T30Error::RateCap`] for a rate cap below 2400 bit/s.
     pub fn new(config: TransmitterConfig) -> Result<Self, T30Error> {
+        if let Some(cap) = config.max_bit_rate.filter(|&cap| cap < LOWEST_BIT_RATE) {
+            return Err(T30Error::RateCap(cap));
+        }
         let tsi = if config.local_ident.is_empty() {
             None
         } else {
@@ -354,6 +361,23 @@ impl Transmitter {
     #[must_use]
     pub fn is_done(&self) -> bool {
         self.state == State::Done
+    }
+
+    /// What the latest DCS (or CTC) selected, once one has gone out.
+    #[must_use]
+    pub fn negotiated(&self) -> Option<&Negotiated> {
+        self.negotiated.as_ref()
+    }
+
+    /// End the session now: DCN (T.30 §5.3.6.1.8 item 1, phase E) unless nothing was sent yet,
+    /// then [`TransmitterEvent::Failed`] with [`FailReason::Stopped`]. Nothing after it is answered.
+    pub fn stop(&mut self, now: Millis) {
+        self.clock = now;
+        match self.state {
+            State::Done => {}
+            State::Idle => self.fail(FailReason::Stopped, false),
+            _ => self.fail(FailReason::Stopped, true),
+        }
     }
 
     /// The call is up: send CNG and wait for the receiver's DIS, for T1 at most.
@@ -628,6 +652,7 @@ impl Transmitter {
             .filter(move |&rate| {
                 offer.is_some_and(|offer| offers(offer.modems, rate))
                     && offers(self.config.modems, rate)
+                    && within_cap(self.config.max_bit_rate, rate)
             })
     }
 
@@ -2572,5 +2597,123 @@ mod tests {
                 pages: 0
             })
         );
+    }
+
+    #[test]
+    fn a_rate_cap_below_2400_is_refused() {
+        let config = TransmitterConfig {
+            max_bit_rate: Some(2_399),
+            ..TransmitterConfig::default()
+        };
+        assert_eq!(
+            Transmitter::new(config).unwrap_err(),
+            T30Error::RateCap(2_399)
+        );
+        let lowest = TransmitterConfig {
+            max_bit_rate: Some(2_400),
+            ..TransmitterConfig::default()
+        };
+        assert!(Transmitter::new(lowest).is_ok());
+    }
+
+    #[test]
+    fn the_dcs_starts_at_the_fastest_rate_within_the_cap_and_falls_back_below_it() {
+        let mut harness = Harness::new(TransmitterConfig {
+            local_ident: "0001".into(),
+            t38: false,
+            max_bit_rate: Some(9_600),
+            ..TransmitterConfig::default()
+        });
+        harness.dis();
+        let rate = |fif: Vec<u8>| {
+            Capabilities::parse(&fif)
+                .unwrap()
+                .signalling_rate()
+                .unwrap()
+        };
+        assert_eq!(rate(harness.last_dcs()), SignallingRate::V17At9600);
+        harness.frame(Fcf::Ftt, &[]);
+        assert_eq!(rate(harness.last_dcs()), SignallingRate::V29At9600);
+        harness.frame(Fcf::Ftt, &[]);
+        assert_eq!(rate(harness.last_dcs()), SignallingRate::V17At7200);
+    }
+
+    #[test]
+    fn a_cap_between_two_rates_sends_at_the_slower() {
+        let mut harness = Harness::new(TransmitterConfig {
+            t38: false,
+            max_bit_rate: Some(13_000),
+            ..TransmitterConfig::default()
+        });
+        harness.dis();
+        let dcs = harness.last_dcs();
+        assert_eq!(
+            Capabilities::parse(&dcs)
+                .unwrap()
+                .signalling_rate()
+                .unwrap(),
+            SignallingRate::V17At12000
+        );
+        assert_eq!(
+            harness
+                .transmitter
+                .negotiated()
+                .map(|negotiated| negotiated.rate),
+            Some(SignallingRate::V17At12000)
+        );
+    }
+
+    #[test]
+    fn nothing_is_negotiated_before_the_first_dcs() {
+        let harness = Harness::sending(1);
+        assert_eq!(harness.transmitter.negotiated(), None);
+    }
+
+    #[test]
+    fn stop_sends_dcn_and_fails_the_session_as_stopped() {
+        let mut harness = Harness::sending(2);
+        harness.dis();
+        harness.frame(Fcf::Cfr, &[]);
+        harness.now += 10;
+        harness.transmitter.stop(harness.now);
+        harness.drain();
+        assert_eq!(harness.last_fcfs(), [Fcf::Dcn]);
+        assert_eq!(
+            harness.events.last(),
+            Some(&TransmitterEvent::Failed {
+                reason: FailReason::Stopped,
+                pages: 0,
+            })
+        );
+        assert!(harness.transmitter.is_done());
+        assert_eq!(harness.transmitter.next_deadline(), None);
+        // Stopped once: a second stop and anything the receiver still sends change nothing.
+        let sent = harness.line.len();
+        harness.transmitter.stop(harness.now);
+        harness.frame(Fcf::Mcf, &[]);
+        assert_eq!(harness.line.len(), sent);
+        assert_eq!(
+            harness
+                .events
+                .iter()
+                .filter(|event| matches!(event, TransmitterEvent::Failed { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn stop_before_the_call_is_up_sends_nothing() {
+        let mut transmitter = Transmitter::new(TransmitterConfig::default()).unwrap();
+        transmitter.stop(0);
+        assert_eq!(
+            transmitter.poll(),
+            Some(TransmitterOutput::Event(TransmitterEvent::Failed {
+                reason: FailReason::Stopped,
+                pages: 0,
+            }))
+        );
+        assert_eq!(transmitter.poll(), None);
+        assert!(transmitter.is_done());
     }
 }

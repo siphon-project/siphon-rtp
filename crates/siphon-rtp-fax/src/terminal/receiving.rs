@@ -10,7 +10,8 @@ use std::collections::VecDeque;
 use crate::error::FaxCodecError;
 use crate::t30::receiver::Millis;
 use crate::t30::{
-    Frame, ImageData, Output, PageQuality, Receiver, ReceiverConfig, ReceiverEvent, T30Error,
+    Frame, ImageData, Negotiated, Output, PageQuality, Receiver, ReceiverConfig, ReceiverEvent,
+    T30Error,
 };
 use crate::terminal::link::{LinkConfig, LinkInput, T38Link};
 use crate::udptl::Reception;
@@ -134,6 +135,24 @@ impl ReceivingTerminal {
     pub fn page_complete(&mut self, quality: PageQuality, now: Millis) {
         self.receiver.page_complete(quality, now);
         self.schedule(now);
+    }
+
+    /// End the session now: whatever has not gone out is dropped and DCN follows (unless nothing
+    /// was sent yet), then [`ReceiverEvent::Failed`] with
+    /// [`FailReason::Stopped`](crate::t30::FailReason::Stopped).
+    pub fn stop(&mut self, now: Millis) {
+        if self.receiver.is_done() {
+            return;
+        }
+        self.link.abandon(now);
+        self.receiver.stop(now);
+        self.schedule(now);
+    }
+
+    /// What the latest accepted DCS selected, once one has arrived.
+    #[must_use]
+    pub fn negotiated(&self) -> Option<&Negotiated> {
+        self.receiver.negotiated()
     }
 
     /// The time is `now`: run the receiver's timers that have expired.
@@ -346,5 +365,40 @@ mod tests {
             Some(ReceiverEvent::Failed { pages: 0, .. })
         ));
         assert!(terminal.is_done());
+    }
+
+    #[test]
+    fn stop_sends_dcn_and_ends_the_session() {
+        let mut terminal = terminal();
+        terminal.start(0);
+        // Mid-DIS: the CSI and DIS are still going out at 300 bit/s.
+        run(&mut terminal, 4_500);
+        terminal.stop(4_500);
+        let sent = run(&mut terminal, 60_000);
+        assert_eq!(indicator(&sent[0].1), Some(Indicator::NoSignal));
+        assert_eq!(sent[0].0, 4_500);
+        let mut assembler = crate::HdlcAssembler::new();
+        let mut fcfs = Vec::new();
+        for (_, ifp) in &sent {
+            let packet = IfpPacket::decode(ifp, Syntax::Syntax2002).unwrap();
+            for field in packet.fields() {
+                if let Some(crate::HdlcEvent::Frame { octets, .. }) = assembler.push(field) {
+                    fcfs.push(Frame::parse(octets).unwrap().fcf);
+                }
+            }
+        }
+        assert_eq!(fcfs, [crate::t30::Fcf::Dcn]);
+        assert!(terminal.is_done());
+        let mut events = Vec::new();
+        while let Some(event) = terminal.poll_event() {
+            events.push(event);
+        }
+        assert_eq!(
+            events.last(),
+            Some(&ReceiverEvent::Failed {
+                reason: crate::t30::FailReason::Stopped,
+                pages: 0,
+            })
+        );
     }
 }
