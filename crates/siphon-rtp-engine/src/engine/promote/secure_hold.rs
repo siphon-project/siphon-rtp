@@ -498,7 +498,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ///
     /// A plain peer keyed by SDES (`sdes`) sends its separate RTCP as SRTCP, opened under its own leg
     /// first (RFC 3711 §3.4).
-    pub(super) fn plain_rtcp_relay(
+    pub(in crate::engine) fn plain_rtcp_relay(
         plain_rtcp: &PlainRtcp,
         secure_endpoint: EndpointId,
         secure_destination: SocketAddr,

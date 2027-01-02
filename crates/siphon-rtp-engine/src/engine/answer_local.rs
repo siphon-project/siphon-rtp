@@ -708,6 +708,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(replacing) => replacing,
             Err(refusal) => return *refusal,
         };
+        // The peer switching an armed call to T.38 (an image-only re-offer): the call is kept and
+        // the fax terminal starts, never a replacement on fresh audio ports.
+        if replacing {
+            if let Some(result) = self
+                .fax_switch("answer_local", client, call_id, sdp, profile)
+                .await
+            {
+                return result;
+            }
+        }
         // Soft per-client call quota — a new session, gated exactly like `offer` (A3 / DoS, docs §5).
         // Re-answering the client's own single-leg call adds no session (the old one is torn down
         // below), so it is admitted at a full quota.
@@ -720,6 +730,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return CmdResult::Error {
                 reason: format!("answer_local: {reason}"),
             };
+        }
+        if let Some(refusal) =
+            super::fax_control::fax_detection_refusal("answer_local", profile, true)
+        {
+            return refusal;
         }
         // `answer_local` terminates the call on the engine and synthesizes its audio, which is the
         // opposite of forwarding the payload untouched. There is nothing to relay a fax to.
@@ -1148,6 +1163,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.set_pipeline(&mut call, PipelineKind::Media);
             // Kept so `offer_far` can grow the call into a relay behind this very answer.
             call.keep_local_answer(kept_offer, kept_answer);
+        }
+        if profile.fax_detection && !self.arm_fax_detection(call_id).await {
+            self.teardown_call(call_id).await;
+            return Some(error_result(
+                "answer_local",
+                &"fax-detection: the call's pipeline did not take the detector",
+            ));
         }
         self.withhold_egress_unless_received(call_id, info.direction);
 

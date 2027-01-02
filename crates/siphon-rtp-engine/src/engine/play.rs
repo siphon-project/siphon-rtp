@@ -9,7 +9,13 @@ use std::sync::Arc;
 
 use crate::conference::ConferenceRegistry;
 use crate::media_fetch::{self, MediaFetchLimits};
-use crate::media_pipeline::{MediaControl, MediaRegistry, PlayRequest};
+use crate::media_pipeline::{
+    is_engine_play, MediaControl, MediaRegistry, PlayRequest, ENGINE_PLAY_IDS,
+};
+
+/// How long an engine tone's start or stop waits for room in a full pipeline mailbox: the actor
+/// drains it in far less, so running out means the actor is stuck or gone.
+const ENGINE_TONE_DELIVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 use super::inject::resolve_toward_a;
 use super::takeover::actor::PLAY_MEDIA_TAKEN_REASON;
@@ -17,9 +23,14 @@ use super::{error_result, ok_empty, unknown_call, ClientId, Engine, PromoteMode,
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Draw the next monotonic `play_media` playback id.
+    ///
+    /// Stays below [`ENGINE_PLAY_IDS`], wrapping to 1 there, so a controller's playback is never
+    /// mistaken for the engine's own tone.
     pub(super) fn next_play_id(&self) -> u64 {
-        self.play_id_counter
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        controller_play_id(
+            self.play_id_counter
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// Shared `play_media` setup: validate ownership, promote an offer-only single-leg IVR call (or a
@@ -125,11 +136,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 {
                     return Err(Box::new(error_result("play_media: url", &error)));
                 }
-                let toward_a = if call_to.is_none() {
-                    false
-                } else {
-                    resolve_toward_a(from_tag, call_to.as_deref(), to_tag)
-                };
+                let toward_a = play_toward_a(from_tag, call_to.as_deref(), to_tag);
                 let play_id = self.next_play_id();
                 self.spawn_media_fetch(MediaFetchRequest {
                     client,
@@ -191,11 +198,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Offer-only single-leg call: both directions face the caller on one endpoint and `process`
         // always runs the `a_to_b` branch, so inject on `a_to_b` (toward_a = false) — see the doc
         // comment. A normal 2-leg call resolves the target leg from `from_tag` as usual.
-        let toward_a = if call_to.is_none() {
-            false
-        } else {
-            resolve_toward_a(from_tag, call_to.as_deref(), to_tag)
-        };
+        let toward_a = play_toward_a(from_tag, call_to.as_deref(), to_tag);
         let play_id = self.next_play_id();
         let gain = Gain::from_decibels(options.gain_decibels.unwrap_or(0));
         if let Some((conference_id, tag)) = seat {
@@ -272,6 +275,54 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
         Ok((duration_ms, play_id))
+    }
+
+    /// Start a tone the engine plays for itself toward a party (a fax sender's CNG) on the call's
+    /// media pipeline, under `play_id`, one of [`ENGINE_PLAY_IDS`]: it supersedes the party's egress
+    /// audio like a `play_media` tone, but its end is never reported, no call-wide stop ends it,
+    /// and no controller verb can address it. Waits for room in a full mailbox (bounded), so the
+    /// start is not lost to a burst of media; whether the pipeline took it.
+    pub(super) async fn start_engine_tone(
+        &self,
+        call_id: &str,
+        toward_a: bool,
+        play_id: u64,
+        spec: ToneSpec,
+    ) -> bool {
+        debug_assert!(is_engine_play(play_id));
+        self.media
+            .control_within(
+                call_id,
+                MediaControl::PlayAudio {
+                    toward_a,
+                    request: Box::new(PlayRequest::Tone(spec)),
+                    overlay: false,
+                    gain: Gain::from_decibels(0),
+                    duration_cap_ms: None,
+                    play_id,
+                    reply: None,
+                    fetch: None,
+                },
+                ENGINE_TONE_DELIVERY,
+            )
+            .await
+    }
+
+    /// Stop the engine's tone `play_id` on the call, waiting for room in a full mailbox as the
+    /// start does. A stop that cannot be delivered means the pipeline is gone, and the tone with it.
+    pub(super) async fn stop_engine_tone(&self, call_id: &str, play_id: u64) {
+        let (reply, _) = tokio::sync::oneshot::channel();
+        if !self
+            .media
+            .control_within(
+                call_id,
+                MediaControl::StopPlayId { play_id, reply },
+                ENGINE_TONE_DELIVERY,
+            )
+            .await
+        {
+            tracing::debug!(target: "siphon_rtp::media", %call_id, play_id, "no pipeline left to stop the engine's tone on");
+        }
     }
 
     /// Fetch a URL playback's WAV on its own task, then start it on the media actor.
@@ -429,6 +480,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 streams: Vec::new(),
                 video_declined: None,
                 stream_id: None,
+                fax_id: None,
+                fax: None,
             },
             Err(error) => *error,
         }
@@ -487,6 +540,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 error_result("stop_media", &"call has no active media playback")
             };
         };
+        // The engine's own tone is not the controller's to stop.
+        if is_engine_play(play_id) {
+            return error_result(
+                "stop_media",
+                &format!("no playback {play_id} is running on this call"),
+            );
+        }
         // Same window, targeted: the id may name a fetch that has not produced audio yet.
         // A fetch already handed to the actor is not answered here: it may be playing, so the stop
         // goes on to the actor (which refuses a cancelled start itself).
@@ -557,6 +617,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
             };
         }
+        // Nor to retune.
+        if is_engine_play(play_id) {
+            return error_result(
+                "set_play_gain",
+                &format!("no playback {play_id} is running on this call"),
+            );
+        }
         let (sender, receiver) = tokio::sync::oneshot::channel();
         if !self.media.control(
             call_id,
@@ -579,6 +646,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &format!("media actor gave no answer ({error}) before the gain was applied"),
             ),
         }
+    }
+}
+
+/// The controller play id for the counter's `count` (which starts at 1): 1 up to just below the
+/// engine's range, then round again from 1.
+fn controller_play_id(count: u64) -> u64 {
+    count.wrapping_sub(1) % (ENGINE_PLAY_IDS - 1) + 1
+}
+
+/// Which direction of the call's pipeline carries a playback toward `from_tag`'s party.
+///
+/// An offer-only single-leg call (no `to_tag`) has both directions facing the caller on one
+/// endpoint, and `process` always runs the `a_to_b` branch, so it injects on `a_to_b`
+/// (`toward_a = false`); see [`Engine::start_play`]. Any other call resolves the party from the tags.
+pub(super) fn play_toward_a(from_tag: &str, call_to: Option<&str>, to_tag: Option<&str>) -> bool {
+    if call_to.is_none() {
+        false
+    } else {
+        resolve_toward_a(from_tag, call_to, to_tag)
     }
 }
 
@@ -818,6 +904,20 @@ mod tests {
     use crate::media_pipeline::{FETCH_CANCELLED, FETCH_HANDED, FETCH_PENDING};
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[test]
+    fn a_controller_play_id_never_reaches_the_engines_range() {
+        use crate::media_pipeline::ENGINE_PLAY_IDS;
+        assert_eq!(super::controller_play_id(1), 1);
+        assert_eq!(super::controller_play_id(2), 2);
+        assert_eq!(
+            super::controller_play_id(ENGINE_PLAY_IDS - 1),
+            ENGINE_PLAY_IDS - 1
+        );
+        assert_eq!(super::controller_play_id(ENGINE_PLAY_IDS), 1);
+        assert_eq!(super::controller_play_id(u64::MAX), 1);
+        assert_eq!(super::controller_play_id(0), 2);
+    }
 
     #[test]
     fn a_start_is_claimed_once_and_never_after_a_cancel() {

@@ -743,6 +743,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 reason: format!("offer: {reason}"),
             };
         }
+        if let Some(refusal) = super::fax_control::fax_detection_refusal("offer", profile, false) {
+            return refusal;
+        }
         if let Some(refusal) = self.replace_offered_call(client, &call_id).await {
             return refusal;
         }
@@ -1099,6 +1102,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 near_local_crypto,
                 near_remote_crypto,
                 near_last_real_remote: None,
+                near_last_real_remote_rtcp: None,
                 // A's DTLS keying when the engine terminates it; the role and the engine's `a=tls-id`
                 // are settled by the answer.
                 near_dtls,
@@ -1163,6 +1167,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // B was shown its own numbers where it had agreed some; A's stay A's.
                 payload_type_map: PayloadTypeMap::from_presentation(Party::Far, &presented_changes),
                 instance: super::next_call_instance(),
+                fax: None,
+                fax_t38: Default::default(),
             }),
         );
         self.index_new_call(&call_id, client);

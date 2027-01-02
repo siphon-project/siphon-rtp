@@ -38,6 +38,8 @@ mod latch_policy;
 pub use capture_session::PcapGauges;
 pub use event_router::ConnectionEvents;
 mod fax;
+mod fax_control;
+mod fax_t38;
 mod floor;
 mod floor_keys;
 mod fork;
@@ -71,6 +73,7 @@ mod offer;
 mod offer_far;
 mod offer_local;
 mod offer_local_formats;
+mod offer_local_shape;
 mod payload_type_map;
 mod pipeline_kind;
 mod play;
@@ -108,7 +111,7 @@ pub use ws_dial::DEFAULT_WS_CONNECT_TIMEOUT;
 
 #[cfg(test)]
 pub(crate) use record::{BRIDGE_REQUEST_TIMEOUT, WRITER_CLOSE_TIMEOUT};
-pub(crate) use telemetry::validate_sip_call_id;
+pub(crate) use telemetry::{validate_sip_call_id, validate_sip_call_id_value};
 
 use dashmap::DashMap;
 use siphon_rtp_codec::factory::CodecSpec;
@@ -603,6 +606,9 @@ struct Call {
     /// read while `near.remote_rtp` is not real. Not checkpointed: a restored call re-learns it from
     /// its next re-offer, and a one-legged ws takeover call is not restorable at all.
     near_last_real_remote: Option<std::net::SocketAddr>,
+    /// The same for A's separate RTCP address (RFC 3605): the last real one, which a join's relay
+    /// keeps sending A's RTCP and its `BYE` to while a hold names no place for it.
+    near_last_real_remote_rtcp: Option<std::net::SocketAddr>,
     /// A DTLS-SRTP offerer the engine terminates: `Some` means the engine is A's DTLS peer and answers
     /// A with its own fingerprint, the DTLS twin of `near_local_crypto`. `None` for any other offerer,
     /// including a DTLS one whose keying is passed through to B untouched.
@@ -809,6 +815,10 @@ struct Call {
     payload_type_map: payload_type_map::PayloadTypeMap,
     /// Which creation of this call-id this is, so a command that awaited knows it is still the one.
     instance: u64,
+    /// The fax armed on the call (`fax_receive` or `fax_send`), and its terminal once the peer switched to T.38.
+    fax: Option<fax_control::FaxArm>,
+    /// The engine's own switch to T.38: the audio it hands back and an offer still out.
+    fax_t38: fax_t38::T38Offering,
 }
 
 use turn_tag::next_call_instance;
@@ -1297,6 +1307,8 @@ pub struct Engine<D: Datapath> {
     recordings: DashMap<String, AudioRecording>,
     /// Monotonic source for `recording_id`, so two recordings on one call never collide.
     next_recording_id: std::sync::atomic::AtomicU64,
+    /// Monotonic source for `fax_id` (`fax_receive`, `fax_send`).
+    next_fax_id: std::sync::atomic::AtomicU64,
     /// How long, in milliseconds, a seat or hold waits for a DTLS leg's handshake
     /// (`DTLS_KEY_WAIT`); a field only so a test can shorten it.
     dtls_key_wait_millis: std::sync::atomic::AtomicU64,

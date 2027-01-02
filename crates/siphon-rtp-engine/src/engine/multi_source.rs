@@ -240,6 +240,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 streams: Vec::new(),
                 video_declined: None,
                 stream_id: None,
+                fax_id: None,
+                fax: None,
             },
             Err(reason) => error_result("start_recording", &reason),
         }

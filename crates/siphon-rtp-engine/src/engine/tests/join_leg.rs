@@ -18,7 +18,7 @@ pub(super) const CALLER_CALL: &str = "caller-call";
 pub(super) const CALLER_TAG: &str = "caller-tag";
 pub(super) const CALLEE_TAG: &str = "callee-tag";
 pub(super) const BROWSER_SSRC: u32 = 0x0B0B_0B0B;
-const CALLER_SSRC: u32 = 0x0C0C_0C0C;
+pub(super) const CALLER_SSRC: u32 = 0x0C0C_0C0C;
 const LOUD: i16 = 9000;
 
 /// How the caller (the host) is keyed.
@@ -69,6 +69,66 @@ pub(super) struct Rig {
     pub(super) callee_offer: Option<String>,
     /// The host's own browser, when the host is keyed by DTLS-SRTP (`HostKeying::Dtls`).
     pub(super) host_browser: Option<HostBrowser>,
+    /// The caller's separate RTCP port (RFC 3605 `a=rtcp`), when the rig was built with one.
+    pub(super) caller_rtcp: Option<RtcpPort>,
+    /// A two-leg host's callee's separate RTCP port, when the rig was built with one.
+    pub(super) callee_rtcp: Option<RtcpPort>,
+}
+
+/// A party's RTCP port that is not its RTP port: its socket, and the engine address its RTCP is sent to.
+pub(super) struct RtcpPort {
+    pub(super) socket: UdpSocket,
+    pub(super) engine: SocketAddr,
+}
+
+/// `text` with its `a=rtcp-mux` line replaced by an explicit RTCP port (RFC 3605).
+fn with_rtcp_port(text: &str, port: u16) -> String {
+    text.replace("a=rtcp-mux\r\n", &format!("a=rtcp:{port}\r\n"))
+}
+
+/// How a plain or SDES host presents itself to the engine, beyond its keying.
+#[derive(Clone, Copy, Default)]
+pub(super) struct HostShape {
+    /// RTCP on a port of its own (RFC 3605 `a=rtcp`), on the caller's and, for a two-leg host, the
+    /// callee's address.
+    pub(super) separate_rtcp: bool,
+    /// The `symmetric` profile flag: an open source gate, the latch following the first stream.
+    pub(super) symmetric: bool,
+    /// The caller signals a private address (RFC 5737 TEST-NET-1) it does not send from.
+    pub(super) nat: bool,
+    /// The `asymmetric` profile flag: the leg replies to its signalled address only, learning nothing.
+    pub(super) asymmetric: bool,
+}
+
+pub(super) async fn separate_rtcp_rig(keying: HostKeying, two_leg: bool) -> Rig {
+    shaped_rig(
+        keying,
+        two_leg,
+        HostShape {
+            separate_rtcp: true,
+            ..HostShape::default()
+        },
+    )
+    .await
+}
+
+pub(super) async fn shaped_rig(keying: HostKeying, two_leg: bool, shape: HostShape) -> Rig {
+    build_rig(keying, two_leg, false, false, None, shape).await
+}
+
+/// The profile the host's answered or offered call is made with.
+fn host_profile(shape: HostShape) -> ProfileFlags {
+    let mut flags = Vec::new();
+    if shape.symmetric {
+        flags.push("symmetric".to_string());
+    }
+    if shape.asymmetric {
+        flags.push("asymmetric".to_string());
+    }
+    ProfileFlags {
+        flags,
+        ..ProfileFlags::default()
+    }
 }
 
 pub(super) fn join_command() -> Command {
@@ -98,28 +158,60 @@ pub(super) fn unjoin_command_of(call_id: &str, from_tag: &str) -> Command {
 }
 
 pub(super) async fn rig(keying: HostKeying) -> Rig {
-    build_rig(keying, false, false, false, None).await
+    build_rig(keying, false, false, false, None, HostShape::default()).await
 }
 
 /// [`rig`] on an engine with a pcap spool in `spool`, or [`two_leg_rig`] when `two_leg`.
 pub(super) async fn spool_rig(keying: HostKeying, two_leg: bool, spool: &std::path::Path) -> Rig {
-    build_rig(keying, two_leg, false, false, Some(spool)).await
+    build_rig(
+        keying,
+        two_leg,
+        false,
+        false,
+        Some(spool),
+        HostShape::default(),
+    )
+    .await
 }
 
 /// The host's call id lands in the call table's shard of the browser's.
 pub(super) async fn colliding_rig() -> Rig {
-    build_rig(HostKeying::Plain, false, true, false, None).await
+    build_rig(
+        HostKeying::Plain,
+        false,
+        true,
+        false,
+        None,
+        HostShape::default(),
+    )
+    .await
 }
 
 /// The host is a relayed two-leg call (caller to callee, plain PCMU), not an answered one.
 pub(super) async fn two_leg_rig() -> Rig {
-    build_rig(HostKeying::Plain, true, false, false, None).await
+    build_rig(
+        HostKeying::Plain,
+        true,
+        false,
+        false,
+        None,
+        HostShape::default(),
+    )
+    .await
 }
 
 /// [`two_leg_rig`] whose caller and callee both negotiate `telephone-event` (RFC 4733) as payload
 /// type 101, so a DTMF block has events to hold back.
 pub(super) async fn two_leg_rig_with_events() -> Rig {
-    build_rig(HostKeying::Plain, true, false, true, None).await
+    build_rig(
+        HostKeying::Plain,
+        true,
+        false,
+        true,
+        None,
+        HostShape::default(),
+    )
+    .await
 }
 
 /// A party's description, with the telephone-event payload type when `events`.
@@ -136,7 +228,15 @@ fn host_sdp(address: SocketAddr, events: bool) -> String {
 /// [`two_leg_rig`] with the caller on SDES-SRTP: a relayed pair of calls the engine bridges without
 /// decoding.
 pub(super) async fn two_leg_sdes_rig() -> Rig {
-    build_rig(HostKeying::Sdes, true, false, false, None).await
+    build_rig(
+        HostKeying::Sdes,
+        true,
+        false,
+        false,
+        None,
+        HostShape::default(),
+    )
+    .await
 }
 
 /// A browser on a keyed DTLS-SRTP Opus leg of an `answer_local` call (ICE-lite, nominated, the
@@ -232,6 +332,7 @@ async fn build_rig(
     collide: bool,
     with_events: bool,
     spool: Option<&std::path::Path>,
+    shape: HostShape,
 ) -> Rig {
     let engine = match spool {
         Some(spool) => super::ice_lite_local::lite_spool_engine(spool),
@@ -283,8 +384,16 @@ async fn build_rig(
                 leg,
                 fingerprint,
             }),
+            caller_rtcp: None,
+            callee_rtcp: None,
         };
     }
+    // A separate RTCP port of the caller's (RFC 3605), on the same address as its RTP port.
+    let caller_rtcp_socket = if shape.separate_rtcp {
+        Some(bound_on(5).await)
+    } else {
+        None
+    };
     let (offer, caller_key) = match keying {
         HostKeying::Plain | HostKeying::Dtls => (host_sdp(caller_addr, with_events), None),
         HostKeying::Sdes => {
@@ -292,10 +401,26 @@ async fn build_rig(
             (savp_answer_sdp(caller_addr, &key), Some(key))
         }
     };
+    let offer = match &caller_rtcp_socket {
+        Some((_, address)) => with_rtcp_port(&offer, address.port()),
+        None => offer,
+    };
+    // A NATed caller signals an address it does not send from.
+    let offer = if shape.nat {
+        offer.replace(&caller_addr.ip().to_string(), "192.0.2.50")
+    } else {
+        offer
+    };
     let mut callee = None;
     let mut callee_offer = None;
+    let mut callee_rtcp = None;
     let result = if two_leg {
         let (callee_socket, callee_addr) = bound_on(6).await;
+        let callee_rtcp_socket = if shape.separate_rtcp {
+            Some(bound_on(6).await)
+        } else {
+            None
+        };
         let offered = engine
             .handle(
                 CLIENT,
@@ -303,7 +428,7 @@ async fn build_rig(
                     call_id: caller_id.clone(),
                     from_tag: CALLER_TAG.into(),
                     sdp: offer,
-                    profile: Default::default(),
+                    profile: host_profile(shape),
                     association: None,
                 },
             )
@@ -313,19 +438,34 @@ async fn build_rig(
             .remote_rtp;
         callee = Some((callee_socket, toward_callee));
         callee_offer = Some(ok_sdp_text(&offered));
-        engine
+        let callee_description = host_sdp(callee_addr, with_events);
+        let callee_description = match &callee_rtcp_socket {
+            Some((_, address)) => with_rtcp_port(&callee_description, address.port()),
+            None => callee_description,
+        };
+        let answered = engine
             .handle(
                 CLIENT,
                 Command::Answer {
                     call_id: caller_id.clone(),
                     from_tag: CALLER_TAG.into(),
                     to_tag: CALLEE_TAG.into(),
-                    sdp: host_sdp(callee_addr, with_events),
+                    sdp: callee_description,
                     profile: Default::default(),
                     association: None,
                 },
             )
-            .await
+            .await;
+        if let Some((socket, _)) = callee_rtcp_socket {
+            let engine_rtcp = sdp::parse(&ok_sdp_text(&offered))
+                .expect("offer")
+                .remote_rtcp;
+            callee_rtcp = Some(RtcpPort {
+                socket,
+                engine: engine_rtcp,
+            });
+        }
+        answered
     } else {
         engine
             .handle(
@@ -334,13 +474,17 @@ async fn build_rig(
                     call_id: caller_id.clone(),
                     from_tag: CALLER_TAG.into(),
                     sdp: offer,
-                    profile: Default::default(),
+                    profile: host_profile(shape),
                 },
             )
             .await
     };
     let answered = sdp::parse(&ok_sdp_text(&result)).expect("caller answer");
     let caller_leg = caller_key.map(|key| SecureLeg::new(&key.key, &answered.crypto[0].key));
+    let caller_rtcp = caller_rtcp_socket.map(|(socket, _)| RtcpPort {
+        socket,
+        engine: answered.remote_rtcp,
+    });
     Rig {
         engine,
         events,
@@ -357,6 +501,8 @@ async fn build_rig(
         caller_answer: ok_sdp_text(&result),
         callee_offer,
         host_browser: None,
+        caller_rtcp,
+        callee_rtcp,
     }
 }
 

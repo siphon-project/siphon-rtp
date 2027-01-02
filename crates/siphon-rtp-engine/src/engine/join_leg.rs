@@ -78,6 +78,7 @@ use super::{
 
 mod boxed;
 pub(in crate::engine) mod carry;
+mod host_rtcp;
 mod plan;
 mod refusal;
 pub(in crate::engine) mod reoffer;
@@ -462,6 +463,8 @@ pub(super) struct JoinPause {
     capture_restore_fault: std::sync::atomic::AtomicBool,
     /// The next retarget of a DTLS host's flow fails, once.
     host_retarget_fault: std::sync::atomic::AtomicBool,
+    /// The next redirect of a host's separate RTCP port to the relay fails, once.
+    host_rtcp_redirect_fault: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -498,6 +501,18 @@ impl JoinPause {
     pub(super) fn fail_host_retarget(&self) {
         self.host_retarget_fault
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next redirect of a host's RTCP port to the relay fail, once.
+    pub(super) fn fail_host_rtcp_redirect(&self) {
+        self.host_rtcp_redirect_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the injected failure of the RTCP port's redirect is armed (and consume it).
+    pub(super) fn take_host_rtcp_redirect_fault(&self) -> bool {
+        self.host_rtcp_redirect_fault
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether the injected failure of a DTLS host's retarget is armed (and consume it).
@@ -885,14 +900,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (mut host_taken, mut lent_taken) = (host_taken, lent_taken);
         self.send_goodbye(
             &host.seat.leg,
-            host_remote,
+            (host_remote, host.rtcp_destination),
             host_taken.relayed_ssrc,
             host_taken.secure.as_mut(),
         )
         .await;
         self.send_goodbye(
             &lent.seat.leg,
-            lent_remote,
+            (lent_remote, None),
             lent_taken.relayed_ssrc,
             lent_taken.secure.as_mut(),
         )
@@ -961,6 +976,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(key) = host_key.as_ref().filter(|_| !host_dtls) {
             media_call = media_call.with_near_secure_leg(key.clone());
         }
+        // A host that keeps RTCP on a port of its own has it carried both ways (RFC 3550 §7).
+        media_call = self.with_host_rtcp(
+            media_call,
+            &held_host(host_key.clone()),
+            &held_lent(Some(lent_key.clone())),
+        );
         // A block of a party's telephone-events (`block_dtmf`) is in force from the relay's first
         // packet: party A is the host's leg, party B the lender's.
         media_call.set_dtmf_blocked(true, host_taken.dtmf_blocked);
@@ -1000,6 +1021,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Err(error) = self
             .datapath
             .install_flow(host.seat.leg.rtp.id, FlowAction::Redirect)
+            .and_then(|()| self.redirect_host_rtcp(&host))
         {
             tracing::error!(target: "siphon_rtp::media", call_id, %error, "join_leg: redirect the host leg");
             return self

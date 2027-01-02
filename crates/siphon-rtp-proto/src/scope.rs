@@ -136,6 +136,12 @@ impl Command {
             | Command::UnblockDtmf { call_id, .. }
             | Command::StartRecording { call_id, .. }
             | Command::StopRecording { call_id, .. }
+            | Command::FaxReceive { call_id, .. }
+            | Command::FaxSend { call_id, .. }
+            | Command::FaxStop { call_id, .. }
+            | Command::FaxT38Offer { call_id, .. }
+            | Command::FaxT38Answer { call_id, .. }
+            | Command::FaxT38Cancel { call_id, .. }
             | Command::AddRecordingSource { call_id, .. }
             | Command::RemoveRecordingSource { call_id, .. }
             | Command::SubscribeRequest { call_id, .. }
@@ -247,6 +253,11 @@ impl Event {
             | Event::CallSummary { call_id, .. }
             | Event::WsTeeStarted { call_id, .. }
             | Event::BeepDetected { call_id, .. }
+            | Event::FaxDetected { call_id, .. }
+            | Event::FaxTransportChanged { call_id, .. }
+            | Event::FaxPage { call_id, .. }
+            | Event::FaxCompleted { call_id, .. }
+            | Event::FaxFailed { call_id, .. }
             | Event::WsTeeEnded { call_id, .. }
             | Event::X3Started { call_id, .. }
             | Event::X3Loss { call_id, .. }

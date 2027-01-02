@@ -78,6 +78,7 @@ mod dtls_sdes_transcrypt;
 mod dtls_session_identity;
 mod early_ice_checks;
 mod evs_leg;
+mod fax_t38_busy;
 mod floor_call_rtcp;
 mod floor_checkpoint;
 mod floor_security_refusals;
@@ -109,6 +110,7 @@ mod join_leg_commit;
 mod join_leg_dtls_both;
 mod join_leg_dtls_host;
 mod join_leg_dtls_shapes;
+mod join_leg_host_rtcp;
 mod join_leg_lifecycle;
 mod join_leg_refusals;
 mod join_leg_reoffer;
@@ -946,6 +948,8 @@ fn seated_with(streams: &[&str]) -> CmdResult {
         streams: streams.iter().map(|stream| (*stream).to_string()).collect(),
         video_declined: None,
         stream_id: None,
+        fax_id: None,
+        fax: None,
     }
 }
 

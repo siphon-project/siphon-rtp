@@ -2267,7 +2267,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "siphon-rtp"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "bytes",
  "clap",
@@ -2291,6 +2291,7 @@ dependencies = [
  "siphon-rtp-datapath",
  "siphon-rtp-dsp",
  "siphon-rtp-dtls",
+ "siphon-rtp-fax",
  "siphon-rtp-hep",
  "siphon-rtp-ice",
  "siphon-rtp-li",
@@ -2316,7 +2317,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-codec"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "criterion",
  "iai-callgrind",
@@ -2329,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-datapath"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -2346,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-dsp"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -2356,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-dtls"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "bytes",
  "rtc-datachannel",
@@ -2371,21 +2372,31 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-ebpf-common"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
+name = "siphon-rtp-fax"
+version = "1.16.0"
+dependencies = [
+ "criterion",
+ "iai-callgrind",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "siphon-rtp-hep"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "siphon-rtp-ice"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -2395,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-li"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "criterion",
  "tempfile",
@@ -2403,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-loadgen"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "clap",
  "futures-util",
@@ -2426,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-media"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -2447,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-ngcompat"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "siphon-rtp-proto",
  "thiserror 2.0.21",
@@ -2457,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-proto"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "proptest",
  "serde",
@@ -2468,14 +2479,14 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-simd"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "siphon-rtp-srtp"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -2493,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-stun"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "criterion",
  "getrandom 0.3.4",
@@ -2503,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-turn"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "bytes",
  "criterion",

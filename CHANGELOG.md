@@ -25,6 +25,206 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   source gate on an endpoint nothing gates: the flow is gated on the signalled address until ICE
   runs again. On the XDP backend a later nomination is still followed without proof.
 
+- **`join_leg` joins a host whose kept leg keeps a separate RTCP port.** A desk phone or trunk caller
+  without `a=rtcp-mux` was refused `join-leg-rtcp-not-muxed` even as the host, so no browser could be
+  joined to it. The relay now carries the host's RTCP port both ways (RFC 3550 section 7.1): its
+  reports go to the browser as SRTCP under the relay's own sender SSRC (section 6.4.1), the browser's
+  go to the host's RTCP port rather than its RTP port. The refusal stays for the lender only (RFC 8834
+  section 5.1.1). An unjoin parks the port. An ICE selection of a leg a companion RTCP relay sends to
+  now moves that relay too.
+  The port is gated by the host's RTP: RTCP is admitted only from the IP the RTP has locked to under
+  an open gate (a symmetric or ICE host no longer takes a stranger's datagram on the port), a plain
+  host is heard before its port is learned only on the SSRC its RTP latched on and after it only from
+  the learned address (SRTCP authentication for a keyed host, RFC 4961), never for an `asymmetric`
+  host, and the port is learned again if the RTP latch follows a rebind to another address (the IP or
+  only the port). A hold never aims it at `0.0.0.0`, a re-offer that moves only the RTCP address or
+  drops the port for `a=rtcp-mux` is refused `join-leg-address-changed`, and a DTLS host with a
+  separate RTCP port is refused `join-leg-dtls-rtcp-not-muxed`. A failed join gives a kernel-relayed
+  two-party host its RTCP rules back; a bridged two-leg host is stopped and the failure names it.
+- **A companion RTCP relay carries RTCP only.** A datagram that is not RTCP (RFC 5761 section 4) on
+  the RTCP port of a party is dropped and counted, where it was sealed under the other leg's key as
+  RTP, and a source that fails the gates is refused before that, so it no longer counts as a sign of
+  life. This also applies to calls that are not joined: the capture-owned relays drop non-RTCP too,
+  the RTCP of a symmetric SrtpMedia or held-DTLS party is dropped until its RTP has locked, the plain
+  peer of a held or released secure party is heard on its own SSRC and then only from the learned
+  port, and the DTLS offerer's plain RTCP port drops non-RTCP.
+
+## [1.16.0] — 2027-01-02
+
+### Added
+
+- **`siphon-rtp-fax`: a T.38 IFP and UDPTL codec, the first piece of fax termination.** A new
+  workspace crate with the ITU-T T.38 Annex A IFP packet codec, for both the 1998 syntax (versions 0
+  and 1) and the 2002 syntax (versions 2 and later), which differ in one extension bit on every data
+  field and so misdecode each other silently. Encoding is BASIC-ALIGNED PER as T.38 clause 7.1
+  specifies. The UDPTL transport delivers IFP packets in sequence order and recovers lost ones from
+  redundant secondaries; its sender repeats recent primaries within the peer's `T38FaxMaxDatagram`.
+  Parity FEC datagrams are decoded but not used for recovery: Annex C contradicts itself on the FEC
+  length and span, and an answerer that lacks a mode it is offered answers a different one, so
+  sessions run on redundancy. Decoding borrows from the datagram and never allocates; both decoders
+  are fuzzed and their vectors were checked with Wireshark's T.38 dissector. Nothing in the engine
+  uses the crate yet.
+- **`siphon-rtp-fax`: T.30 frames, and reference fax sessions to test against.** HDLC frames are
+  reassembled from the IFP data fields that carry them (T.38 Table 5), and parsed into the T.30
+  signal, the DIS/DTC/DCS capability field of Table 2 (with a builder for our own), the 20-digit
+  identifications and the error correction mode frames (FCD, PPS, EOR, PPR, CTC). Bit order is the
+  trap here: T.38 puts the first transmitted bit in the most significant bit of an octet, so signals
+  and capability bits read as T.30 writes them while numbers and characters, sent least significant
+  bit first, arrive bit-reversed. `tools/fax-fixtures` generates complete fax calls between two
+  spandsp T.38 terminals in a container (spandsp is never linked or depended on); the committed
+  sessions cover T.38 versions 0 and 2 with and without ECM, and every one of their T.30 frames
+  parses here exactly as Wireshark's T.30 dissector reads it.
+- **`siphon-rtp-fax`: the T.30 receiver, without ECM.** A sans-I/O state machine for the called
+  terminal: it answers with CED, offers its capabilities in DIS (repeated every T4 until T1), checks
+  the DCS against them, judges the training check, takes page data and answers each post-message
+  command with MCF, RTP or RTN from the page quality its caller reports, and ends on DCN. Timers run
+  off the caller's clock. Replayed against the sending half of the reference sessions, it answers
+  frame for frame as spandsp's receiver did. Identifications now go on the wire with the number's
+  last digit first and the padding after it, as spandsp and Wireshark expect.
+- **`siphon-rtp-fax`: error correction mode on the receiving side.** The receiver offers ECM and
+  T.6 in its DIS and takes a page as blocks of FCD frames, asking for missing frames again with PPR
+  until each block is whole, answering CTC with CTR and EOR with ERR, and handing every finished
+  block to its caller (T.30 Annex A). Blocks land in one buffer allocated per session, so receiving
+  a frame never allocates. A PPS after a retransmission counts the frames sent again, not the block
+  (A.2.3), so the block's size is taken from its first PPS. `Negotiated` now says which coding the
+  DCS chose (MH, MR or MMR) and the ECM frame size. The fixture generator can lose chosen ECM frames
+  on the way to the receiver, and two new spandsp sessions (one PPR; four PPRs then CTC) are
+  replayed against the receiver, which answers each with spandsp's PPR maps octet for octet and
+  ends with the same document as the clean session. The HDLC assembler marks a frame bad when
+  packets went missing under it, and the fixture clock is now frozen so regenerated TIFFs are
+  byte-identical.
+- **`siphon-rtp-fax`: the receiving terminal over T.38.** `ReceivingTerminal` binds the T.30
+  receiver to a UDPTL stream, sans-I/O: datagrams in, page data out through one callback (non-ECM
+  data as it arrives, ECM blocks once confirmed), and its own datagrams written into a caller-owned
+  buffer when they are due. What it sends is paced as a modem would put it on the line, because
+  the far end is usually a gateway turning packets back into V.21 at 300 bit/s: one second of
+  preamble, then one HDLC octet per packet, every indicator and signal end sent three times under
+  one sequence number. A sequence gap UDPTL redundancy could not fill marks the frame in progress
+  bad. T.30 timers that run from the end of our signal (T2, T4) now start when its last packet
+  goes out, not when it was queued, or a 1.6 s DIS would eat half of T4. The reference sessions
+  replayed as UDPTL datagrams get spandsp's answers octet for octet, each burst within 150 ms of
+  spandsp's, including a mid-frame loss that must end in a PPR for that frame alone, and
+  Wireshark's T.38 dissector reads every datagram we send.
+- **`siphon-rtp-fax`: the T.30 transmitter, without ECM.** The sending side of the procedure as a
+  sans-I/O state machine: CNG until the receiver's DIS, then TSI and a DCS that picks the fastest
+  rate both terminals have, fine resolution and MR coding only where the receiver has them, and a
+  minimum scan line time resolved against the chosen resolution (Table 2's "half that at fine"
+  codes have no DCS equivalent). It trains, sends each page, and acts on the verdict: MCF moves on,
+  RTP trains again first, RTN trains one rate slower and sends the page again, PIP and PIN go back
+  to phase B as T.30 says to without an operator, FTT falls back one rate at a time. A command goes
+  out three times without a response before DCN. The response timer starts when the caller
+  reports the command gone, because DCS with its training check outlasts T4 on the wire. Every
+  frame carries the X bit, set by the terminal that received the DIS. Replayed against the
+  receiving half of the reference sessions, it sends what spandsp's sender sent, octet for octet.
+  A received DCS whose minimum scan line time uses one of those DIS-only codes is now refused.
+- **`siphon-rtp-fax`: ECM transmit.** The transmitter selects error correction mode when the
+  receiver offers it, MMR coding when both have it (T.6 only runs with ECM), and 64-octet frames
+  when the receiver prefers them. Each page goes out in blocks of up to 256 FCD frames, cut from the
+  caller's page data into one buffer allocated up front, so a block and its retransmissions never
+  allocate. A PPR gets the frames it asks for and a PPS that counts them. The fourth PPR for a block
+  gets CTC while the retransmissions still make progress, one rate slower (the same call as on
+  RTN; spandsp keeps the rate), with long training after CTR; once they stop making progress it
+  gets EOR, and the page goes on without the missing frames. RNR gets RR until the receiver is
+  ready or T5 runs out. Replayed against the receiving half of the five ECM reference sessions,
+  including the PPR and CTC ones, it sends every partial page and PPS that spandsp's sender sent,
+  octet for octet; the only difference is the CTC rate. Run against our own receiver with frames
+  lost on the way, the document arrives through PPR, CTC and EOR.
+- **`siphon-rtp-fax`: the sending terminal over T.38.** `SendingTerminal` binds the T.30
+  transmitter to a UDPTL stream, the way `ReceivingTerminal` binds the receiver. Pages are asked
+  for when they are about to go out, since how they must be coded is known only after the DIS, and
+  kept for an RTN resend and for every ECM block. The link now puts high-speed signals on the wire
+  too: CNG until the next signal, the training check as 1.5 s of zeros after a long training, pages
+  after a short one (V.17's resync train, except for TCF and the first partial page after CTC),
+  ECM frames as HDLC at the image rate, each after its modem's training time (Table 3/V.17,
+  Table 5/V.29, Table 3/V.27 ter) and paced at the line rate in 30 ms packets cut to fit the peer's
+  `T38FaxMaxDatagram`. Our own signals keep 75 ms apart where the modulation changes, our first
+  high-speed signal waits 75 ms after the receiver's V.21 (T.30 §5.3), and a high-speed signal ends
+  for the T.30 timers when its last octets have, not when its last packet left. This adds the
+  75 ms after CED to the receiving terminal that T.30 §4.1.1 asks for. Replayed in closed loop
+  against the receiving half of all seven reference sessions, it sends what spandsp's sender sent:
+  the same frames octet for octet, the same trainings, the same page data in packets of the same
+  size at the same rates, never slower than spandsp; only the training check is 1.5 s against
+  spandsp's 1.62 (both within T.30's ± 10%) and the CTC rate differs as before. Wireshark's T.38
+  dissector reads every datagram it sends, and against our receiving terminal the document
+  arrives through datagram loss, with and without UDPTL redundancy.
+- **`siphon-rtp-fax`: T.4 and T.6 page coding.** `PageDecoder` turns MH and MR (T.4) and MMR (T.6)
+  page data into rows as it arrives, in any pieces, and `PageEncoder` codes rows back into any of
+  the three, with K = 2 or 4 for MR, fill to the receiver's minimum scan line time without ECM,
+  and RTC or EOFB. Without ECM a line that does not decode is counted bad, the row above stands in
+  for it and decoding picks up at the next EOL (in MR, lines coded against it are bad too until the
+  next 1D line); `copy_quality` turns the counts into MCF, RTP or RTN, with the thresholds and
+  their reasoning next to it. Under ECM a coding error fails the page. Checked against independent
+  coders of the same two pages: libtiff's MMR and spandsp's MR, MMR and MH all decode to the rows
+  Pillow reads from libtiff's file, and the encoder codes those rows as each of them did, bit for
+  bit apart from fill (spandsp's MR page with no fill due, fill and all). A damaged line costs
+  that line alone. Fuzzed, including a differential check that whatever rows the decoder hands
+  out the encoder codes back to the same rows, and no allocation per page once warm.
+- **`siphon-rtp-fax`: TIFF Class F.** `TiffWriter` writes received pages into a file one strip per
+  page (`RowsPerStrip` = `ImageLength`), MH and MR as `Compression` 3 with `T4Options`, MMR as
+  `Compression` 4, with `PageNumber` and the fax quality fields. `PageCollector` puts a received
+  page together as it arrives: its copy quality, and the data to store, which is the data as
+  received unless lines were bad, in which case the repaired rows are coded again so that every
+  strip decodes cleanly (`BadFaxLines` and `ConsecutiveBadFaxLines` still record the reception,
+  `CleanFaxData` 1). `Document` reads a file to send under a strict profile (1728 wide, 204 x 98 or
+  196 dpi or the metric equivalent, MH, MR or MMR, one strip per page, either byte order, either
+  `FillOrder`) and refuses anything else with the reason; it bounds every offset and caps the page
+  count. `PagePreparer` decodes a page and codes it the way the DCS settled on, every second line
+  for a receiver without fine. Checked against files libtiff and spandsp wrote (each page sent
+  decodes to the rows Pillow reads) and with Pillow and ImageMagick reading a file our writer wrote,
+  which the tests then hold the writer to byte for byte. Fuzzed (`tiff_fuzz`), and no allocation per
+  page once warm.
+- **`siphon-rtp-fax`: a rate cap and a clean stop for both terminals.** `max_bit_rate` on the
+  receiver and transmitter configuration caps the rate (2400 bit/s at least). The transmitter never
+  selects a faster rate; the receiver offers the smallest modem class in its DIS that reaches the cap
+  and answers a training check above it with FTT, so the transmitter steps down (a DIS names modems,
+  not rates). `stop` ends a session from either side: what has not gone out is dropped, a signal on
+  the line ends with `no-signal`, DCN follows, and the session fails as `Stopped`. `FailReason` gains
+  a stable `code()` and a `Display` with its detail, and both terminals expose `negotiated()`.
+- **Fax reception over T.38: `fax_receive` and `fax_stop`.** `fax_receive` arms a single-leg call
+  the engine answered as a fax receiver and returns a `fax_id`. The peer's switch to T.38 (an
+  image-only re-offer, delivered as another `answer_local`, or a `reoffer` from the call's party) then
+  keeps the call instead of replacing it: the audio stops, one image endpoint is bound, the answer
+  states the engine's own T.38 parameters by the offer/answer rules of T.38 Annex D, and the engine's
+  T.30 receiver runs on the stream behind the same source gate and learn-once latch as the T.38
+  relay. Pages go into a TIFF Class F file, written at the end to `<path>.partial`, synced and
+  renamed, so `fax_completed` only ever names a whole file; a failed fax keeps its whole pages and
+  names them in `fax_failed`. Events `fax_transport_changed`, `fax_page`, `fax_completed` and
+  `fax_failed`, each carrying the `sip_call_id` given to `fax_receive` (else the call's own) so a
+  controller files them under its dialog; `query` reports an armed or running fax; prompts and recordings end with reason `fax`
+  when a fax is armed, and verbs that would talk over it or move its media are refused
+  `fax-active`. Refusals are `<verb>: fax-<token>: ...`. An image-only re-offer on a call with no
+  fax armed is refused `fax-not-armed` rather than failing to parse. Proto: new commands, events,
+  `CmdResult::Ok` fields `fax_id` and `fax`, and the `fax` reason on `PlayEndReason` and
+  `RecordingEndReason`. Fax state is not checkpointed for HA. Tested end to end against a live T.38
+  sender over the loopback datapath; Pillow and ImageMagick read the files the engine wrote back to
+  the rows sent.
+- **Fax transmission over T.38: `fax_send`.** Arms an answered single-leg call (`answer_local`, or
+  `offer_local` once answered) as the fax sender, from a TIFF Class F file read and checked at the
+  verb (`fax-bad-tiff`, `fax-bad-path`). The same switch to T.38 starts the engine's T.30
+  transmitter; each page is coded for the receiver's DCS off the reactor, the first one as soon as
+  the DCS goes out so it is ready before the training check ends, with fine pages reduced to
+  standard for a receiver without fine. `fax_page` follows the receiver's answer to each page,
+  `fax_completed` its confirmation of the last one. Both terminals now share one source gate, actor
+  and registry. Tested end to end against a live T.38 receiver whose decoded rows match the file.
+- **An armed `fax_send` calls with CNG.** Until the far end switches to T.38, the engine plays the
+  calling tone toward it on the audio (T.30 §4.2: 1100 Hz, on 0.5 s, off 3 s), so a gateway that
+  listens for it re-offers T.38, which is how an outbound fax call gets switched. CNG ends at the
+  switch, at `fax_stop` or with the call, and is never reported as a `play_finished`. While a fax
+  is armed, `stop_media` and `set_play_gain` are refused `fax-active` as well.
+- **`fax_detection` reports a fax machine on the audio.** A profile flag for calls the engine
+  terminates: the far party's decoded audio is checked for CNG (T.30 §4.2, 1100 Hz) and CED or
+  ANSam (T.30 §4.1.1, 2100 Hz), each reported once as `fax_detected`, also while a prompt plays or
+  the call is recorded. The detector in `siphon-rtp-dsp` is tested against tones generated by
+  spandsp (committed, with the generator in `tools/fax-fixtures`), clean and at 20 dB SNR, and
+  stays silent on speech. Refused on relayed calls and `ws_uri` takeovers.
+- **The engine can offer the switch to T.38 itself.** `fax_t38_offer` on an armed call returns
+  the re-INVITE offer (the audio kept at port 0 per RFC 3264 §8.2, then `m=image … udptl t38`
+  with the engine's T.38 parameters), `fax_t38_answer` takes the peer's answer and starts the
+  terminal the same way a peer's own switch does, and `fax_t38_cancel` withdraws a refused offer
+  and hands back the call's audio as an offer. `node_info` lists `fax_t38`.
+
+### Fixed
+
 - **A browser that moves its media to a later nomination is followed, by proof its leg can give.**
   A peer that nominates another pair after completion (browsers do, on a network change or a second
   interface) used to keep sending into a path the engine no longer accepted. On the loopback backend
@@ -33,11 +233,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   any candidate (a NAT rebind's peer-reflexive one included); a plain leg whose path has carried no
   stream yet has nothing to continue and follows the hardened ice-lite rule below instead;
   a leg the engine keys (SDES or DTLS-SRTP in its media path or in a single-leg call it answers or
-  offers itself, a DTLS party of a crypto bridge, or an SDES party of the SDES bridge) only on a
-  packet its key authenticates, checked read-only so a replay of what the old path received never
-  moves it. On either, the nominating check alone moves nothing. Every other leg (SRTP relayed end
-  to end, a plain party of a crypto bridge, a seat, a takeover, a data-only association, a joined or
-  lent leg) and a keyed leg before its first key follow the ice-lite rule they had, hardened: a fresh nominating check of equal or
+  offers itself, or a DTLS party of a crypto bridge) only on a packet its key authenticates, checked
+  read-only so a replay of what the old path received never moves it. On either, the nominating check
+  alone moves nothing. Every other leg (SRTP relayed end to end, an SDES or plain party of a crypto
+  bridge, a seat, a takeover, a data-only association, a joined or lent leg) and a keyed leg before
+  its first key follow the ice-lite rule they had, hardened: a fresh nominating check of equal or
   higher priority moves the path at once, at most once per 5 s hold-down, a lower one is counted.
   A replayed or retransmitted check never moves or proposes anything: each ICE session remembers its
   last 2048 nominating checks (16 KiB), shared by every endpoint with the session's credentials,

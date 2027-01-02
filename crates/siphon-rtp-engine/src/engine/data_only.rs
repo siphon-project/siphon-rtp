@@ -51,6 +51,8 @@ pub(super) fn profile_refusal(verb: &str, profile: &ProfileFlags) -> Option<CmdR
         "capture"
     } else if profile.video_relay == VideoRelay::Anchor {
         "video_relay"
+    } else if profile.fax_detection {
+        "fax_detection"
     } else {
         return None;
     };

@@ -901,6 +901,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 near_local_crypto: None,
                 near_remote_crypto: None,
                 near_last_real_remote: None,
+                near_last_real_remote_rtcp: None,
                 // A terminated DTLS offerer is never checkpointed (its pipeline maps to the refused
                 // DTLS snapshot), so a restored call never carries A's DTLS keying.
                 near_dtls: None,
@@ -983,6 +984,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 relayed_origins: Default::default(),
                 payload_type_map,
                 instance: super::next_call_instance(),
+                fax: None,
+                fax_t38: Default::default(),
             }),
         );
         // Register the reconstructed call under the requesting (standby) client.

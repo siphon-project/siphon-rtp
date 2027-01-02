@@ -1016,6 +1016,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 reason: format!("answer: {reason}"),
             };
         }
+        if let Some(refusal) = super::fax_control::fax_detection_refusal("answer", profile, false) {
+            return refusal;
+        }
         let AnswerExchange {
             answer_to_tag,
             dialog_from_tag,

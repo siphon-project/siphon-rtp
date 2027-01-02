@@ -47,6 +47,10 @@ pub(in crate::engine) struct LegRead {
     /// The call is a two-leg relay in the kernel (or XDP) datapath, owned by no media actor: its
     /// flows can be installed again, so a commit that fails can still hand it back.
     pub(super) kernel_relay: bool,
+    /// Where the leg's own RTCP port is, when it keeps one: its last real signalled RTCP address
+    /// (RFC 3605) with the call's `received-from` hint applied, as the kernel's RTCP rule aims it.
+    /// `None` when the leg multiplexes, or signalled none that names a place.
+    pub(super) rtcp_destination: Option<std::net::SocketAddr>,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -345,6 +349,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let bridge_dtls = single && self.dtls_bridge().awaits_handshake(leg.rtp.id);
         let keying = if bridge_dtls { Keying::Dtls } else { keying };
         match (role, keying) {
+            // RFC 8834 §5.1.1 / RFC 5761: a browser multiplexes its RTCP onto its RTP port, so the
+            // lent leg is refused if it is found with a port of its own. (The relay carries it to
+            // the browser as SRTCP on the one port.)
+            (JoinRole::Lender, Keying::Dtls) if leg.rtcp.is_some() => {
+                return Err(refused(
+                    "rtcp-not-muxed",
+                    "the lent leg keeps a separate RTCP port, but a browser multiplexes RTCP onto \
+                     its RTP port (RFC 8834 §5.1.1)",
+                ))
+            }
             (JoinRole::Lender, Keying::Dtls) => {}
             (JoinRole::Lender, _) => {
                 return Err(refused(
@@ -353,7 +367,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 ))
             }
             // A host whose kept leg is DTLS-SRTP too: the relay keys each party from its own
-            // association (RFC 5764 §4.2), and neither association is touched by the join.
+            // association (RFC 5764 §4.2), and neither association is touched by the join. A host
+            // that does not multiplex keeps its RTCP on the port it signalled (RFC 5761 §5.1.1),
+            // which the relay carries as its RTCP translator (RFC 3550 §7, `with_host_rtcp`).
+            // RFC 5764 §4.2 and RFC 8842 §5.5 key a DTLS-SRTP leg on one association, which WebRTC
+            // runs with RTCP multiplexed (RFC 8834 §5.1.1): a DTLS host that keeps a port of its
+            // own is not one the relay can key, and is refused rather than relayed unkeyed.
+            (JoinRole::Host, Keying::Dtls) if leg.rtcp.is_some() => {
+                return Err(refused(
+                    "dtls-rtcp-not-muxed",
+                    "the DTLS-SRTP host leg keeps a separate RTCP port, but its association \
+                     multiplexes RTCP onto the RTP port (RFC 5764, RFC 8834 §5.1.1)",
+                ))
+            }
             (JoinRole::Host, _) => {}
         }
         // An SRTP the engine relays end to end without a key could only be mixed as ciphertext.
@@ -367,12 +393,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "attachment",
                 "the call's SRTP runs end to end between the parties; the engine holds no key to \
                  decrypt the leg",
-            ));
-        }
-        if leg.rtcp.is_some() {
-            return Err(refused(
-                "rtcp-not-muxed",
-                "the leg keeps a separate RTCP port, which the join's relay does not carry",
             ));
         }
         let Some(codec) = codec else {
@@ -399,6 +419,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "the leg runs ICE and no connectivity check has validated a pair yet",
             ));
         }
+        let rtcp_destination = match party {
+            // A hold names no place for the port (`0.0.0.0`, RFC 3264 §8.4): the last real one stays.
+            Party::Near => leg
+                .remote_rtcp
+                .filter(super::super::reoffer::is_real_address)
+                .or(call.near_last_real_remote_rtcp)
+                .map(|address| (address, call.offer_received_from)),
+            // The far leg of a relayed call keeps no last real address: a host held at `0.0.0.0`
+            // before the join has no RTCP destination until its own RTCP arrives, and its RTCP
+            // direction drops meanwhile (nothing is guessed). The kernel's latched RTCP source is
+            // not carried over.
+            Party::Far => leg
+                .remote_rtcp
+                .filter(super::super::reoffer::is_real_address)
+                .map(|address| (address, call.far_received_from)),
+        }
+        .and_then(|(address, received_from)| {
+            super::super::negotiate::apply_received_from(Some(address), received_from)
+        })
+        .filter(|_| leg.rtcp.is_some());
         let latch_off = call.latch_off.of(party);
         let kept_is_caller = party == Party::Near;
         Ok(LegRead {
@@ -409,6 +449,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ice,
             receives: self.leg_receives(direction, leg.remote_rtp, leg.rtp.id),
             kept_is_caller,
+            rtcp_destination,
             kernel_relay: !single
                 && matches!(call.pipeline, PipelineKind::Passthrough | PipelineKind::Media)
                 && !call.relay_flows.is_empty()

@@ -2334,6 +2334,72 @@ only who owns them, never what each leg accepts.
 - **A new stream toward each party.** The relay sends its own SSRC, sequence and timestamp base
   (RFC 3550 section 8.2), after an RTCP `BYE` for the stream the party had been receiving (section
   6.3.7). The engine signals no `a=ssrc`, so no signalled SSRC is contradicted.
+- **A separate RTCP port is gated by its RTP.** A host that declined `a=rtcp-mux` (RFC 5761 section
+  5.1.1) keeps its RTCP on the port it signalled, and the join carries it through the companion RTCP
+  relay that a party with a port of its own already has. The relay's checks, in order:
+  - **The RTP lock.** Under an open gate (`symmetric`, or an ICE leg before its selection) RTCP is
+    admitted only from the IP the party's RTP has locked to, and from nowhere before RTP has locked.
+    Every other gate (the signalled `Exact` address, a subnet for a carrier that splits RTP and RTCP
+    across nearby addresses, the pair an ICE agent selected) applies to RTCP as to RTP. The RTCP port
+    does not latch a source of its own at the RTP latch (RFC 3550 section 8).
+  - **The source gate** the RTP port has. A source that fails either gate is refused, which is no
+    sign of life (it never holds an idle call open), whatever it sends.
+  - **RTCP only.** From a source the gates admit, a datagram whose second byte is not an RTCP packet
+    type (RFC 5761 section 4, RFC 7983) is dropped and counted as dropped from the peer: RTP sent to
+    the RTCP port is never sealed under the browser's key, which would step round the RTP latch, the
+    transcode, the DTMF block and the taps.
+  - **Its own RTCP, for a plain party.** A plain party whose RTCP port the relay learns (below) is
+    heard before it is learned only when the first report (SR or RR) of the compound carries the SSRC
+    its RTP latched on (RFC 3550 section 6.4.1), and after it only from the learned address, as its
+    RTP is past the latch. A forged report from another port of the same IP is refused. An SDES or
+    DTLS party is heard on the authentication of its SRTCP instead (RFC 3711 section 3.4). A party
+    that has sent no RTP yet (it only receives, and its receiver reports are its RTCP) has no SSRC
+    to prove: it is heard on the gates alone and cannot teach its port until its RTP has latched,
+    and a forger of its IP is not told from it in that window. A party that does not learn
+    (`asymmetric`) keeps the gates alone, with nothing to prove its RTCP port.
+  - **The sender SSRC** of each report leaves as the relay's egress SSRC, as on the multiplexed port
+    (RFC 3550 section 6.4.1), and nothing else of the compound changes: a sender report's RTP
+    timestamp and packet and octet counts are left as received there too (section 7.2).
+
+  The port of the party the browser's RTCP goes to is the signalled RTCP address (the last real one
+  across a hold's `0.0.0.0`, received-from applied) until it is learned, and then the address the
+  party's own RTCP came from (symmetric RTCP, RFC 4961), on the proof above and only for a party that
+  learns at all. It is learned once for as long as the party's RTP stays on the address it had then: a
+  second source moves nothing, and an RTP latch that follows a same-SSRC rebind to another address (the
+  IP, or only the port) frees the port to be learned again under the same proof. With no real address
+  the direction drops: nothing is
+  guessed, and never to the RTP port. The `BYE` the end of the join sends goes to that same address. A
+  DTLS host with a separate RTCP port is refused `join-leg-dtls-rtcp-not-muxed` (RFC 5764, RFC 8842),
+  and a re-offer of a joined host that moves its RTCP address, or drops the port for `a=rtcp-mux`, is
+  refused `join-leg-address-changed` as an RTP move is. A host that was held (`0.0.0.0`) before it was
+  joined, on the far leg of a relayed call, has no last real RTCP address to carry and its RTCP is
+  dropped until its own arrives. An ICE selection of the browser moves the relay's destination with
+  its media. When the join ends the port is parked (`Drop`) for a leg that returns to a pipeline of its
+  own. When a commit fails, a two-party host whose relay is in the kernel gets its rules back; a
+  two-leg host whose media is bridged (two actors, or SDES beside a plain peer) is stopped, the
+  failure names it, and its RTCP crosses no more.
+
+  The RTCP-only check, the RTP lock and the follow latch sit in the shared companion relay of a
+  `MediaCall`, so they are not specific to a join. Which relays have what:
+  - Relays built with a party (`from_party`): the RTP lock, the rename and, where the opposite
+    direction keeps a port of its own (`rtcp_out`), the follow latch. These are the join's host relay
+    and the plain peer of a held or released secure party (`plain_rtcp_relay`), and both relays of a
+    transcoding call whose far party is secure (`secure_rtcp_relays`, symmetric SrtpMedia).
+  - The DTLS offerer's plain RTCP port (`install/dtls.rs`): no party, so no RTP lock (its RTCP is
+    SRTCP-authenticated, RFC 3711 section 3.4), and it does not follow a source; it has the RTCP-only
+    check.
+  - The capture-owned relays (`capture_session.rs`): no party, no RTP lock and no latch, so on a
+    `symmetric` call the port beside the media is gated by the source gate alone. This predates the
+    join and is a known gap, tracked apart from this change; they have the RTCP-only check.
+  - The floor call's relays (`rtcp_relay.rs`): not a `MediaCall` relay, they have their own RTCP-only
+    check and the gate of their kernel rule.
+
+  This changes calls that are not joined: the RTCP of a symmetric SrtpMedia or held-DTLS party is
+  dropped until its RTP has locked, a non-RTCP datagram on any companion relay is dropped (counted
+  live only from an admitted source), and the plain peer of a held or released secure party learns its
+  RTCP port on the proof above instead of staying on the signalled one, and hears only that address
+  and, before it is learned, only its own SSRC once it sends RTP (a party that only receives is heard
+  on the gates alone meanwhile).
 - **Refusals first.** Every refusal (`join-leg-*`) is settled while both calls relay as they did; every
   DTLS handshake the join depends on is waited for within one shared 5 s budget (RFC 5764 section 4.2),
   then `join-leg-dtls-pending`; the
@@ -3056,6 +3122,37 @@ own copy of Layers 2–3. Layer 1 is where it differs, and that difference is th
   (`all_endpoint_ids`) for the media-timeout sweep and teardown, and the relay stamps datapath
   activity only for a datagram that cleared both gates — so a spoofed spray cannot extend a call's
   life, and a fax-only call (which by then carries no audio at all) is not reaped mid-transmission.
+
+### Layer 5g-ii — The engine as a fax terminal (`fax_receive`, `fax_send`)
+When a single-leg call armed with `fax_receive` or `fax_send` switches to T.38, the engine does not
+relay the image stream: it **terminates** it. The fax terminal (`fax_terminal.rs`) is the T.30
+receiver or transmitter, so unlike the relay it parses every datagram (UDPTL, then the T.38 IFP
+packet, then HDLC frames and, when receiving, page data) and answers on the same endpoint. Both roles
+sit behind one `StreamGate`, so the layers below are one implementation, not two. The stream is the same inbound surface as Layer 5g, and it gets the same
+layers, in the same order, before any of those bytes are parsed:
+
+- **Layer 1:** `FlowAction::Redirect`, installed only after the terminal is registered (the first
+  datagram finds it), for the reasons Layer 5g gives. The terminals share the UDPTL relay's routing
+  table (`UdptlRegistry`, one endpoint lookup), so the single redirect dispatcher needs nothing new.
+- **Layer 2:** the image endpoint is gated to the address the re-offer's `m=image` signalled,
+  tightened to `received-from`, through the same `bridge_source_filter`.
+- **Layer 3:** the same learn-once `OpaqueLatch` (no SSRC, so never moved); an `asymmetric` caller
+  never learns and is answered at its signalled address. The terminal's answers go to the latched
+  source once there is one, else to the signalled address, and never anywhere else.
+- **Parsing after the gates.** Only a datagram that cleared both reaches the UDPTL and IFP decoders,
+  which are the fax crate's own and fuzzed there (`udptl_fuzz`, `t38_ifp_fuzz`); the page data goes to
+  the T.4/T.6 decoder (`t4_decode_fuzz`) and out to a TIFF writer whose output the crate checks with
+  third-party readers. A datagram that does not decode is dropped and counted, never fatal.
+- **Bounded.** The terminal's mailbox is bounded (256) and a full one drops the datagram, like the
+  relay's. Page decode and the TIFF append run on the blocking pool, one page at a time; the file is
+  written once, at the end, to `<path>.partial`, synced, then renamed, so a reader never sees a half
+  file. A sender's pages come from a file the controller named, read once at `fax_send` (at most
+  16 MiB, parsed by the fuzzed `tiff_fuzz` reader before it is accepted) and coded on the blocking
+  pool; nothing the peer sends reaches that file.
+- **Liveness:** `Ingress::record` for every datagram, `Accepted` only past both gates, so a spoofed
+  spray neither keeps the call alive nor reaches the parser. The image endpoint joins the call's
+  endpoint set for the media-timeout sweep and teardown; teardown stops the terminal (`call_ended`,
+  nothing more is sent) and frees the endpoint.
 
 ### Layer 5h — The MCPTT floor-control stream of a forwarding-room seat
 A forwarding-room seat may offer `m=application <port> udp MCPTT` (3GPP TS 24.380 §14, SDP per
@@ -3824,6 +3921,7 @@ incidental — they are the security property of each consumer:
 | SIPREC raw tee (`subscribe_*`) | in `handle`, after decrypt | plaintext, pre-transcode |
 | WebSocket tee (`attach_ws_tee`) | post-decode fan-out; on a crypto bridge, between the bridge's transforms | decoded PCM — on a bridge, decoded by the tee's own task from the plaintext RTP the engine **accepted** (after the gate, the latch and the crypto), exactly where the X3 tap sits |
 | Decoded recording (`start_recording`, `wav`) | the same two points as the tee | decoded PCM, written to disk. On a bridge it shares the tee's tap: an endpoint carries a set of plaintext taps keyed by consumer, so a tee and a recording coexist and each is removed without disturbing the other. The set moves with the endpoint when a renegotiation re-registers the bridge's flows |
+| Fax terminal (`fax_receive`, `fax_send`) | in `FaxRegistry::dispatch`, after the source gate and the opaque latch (Layer 5g-ii) | the UDPTL the engine **accepted**, decoded into T.30 (and, when receiving, page data written to disk as TIFF Class F) |
 | **Lawful interception (`attach_x3`)** | in `handle` after decrypt **and** after the authentication decision; plus both crypto bridges; in a conference room, on the seat's ingress right after the shared ingress chain accepted it and on the stream the room sends the seat, built and protected successfully, before it is queued; on a WebSocket-takeover leg, in `WsRegistry::dispatch` after the gate, the SRTP authentication and the latch, and in the bridge's drain task on the plaintext packet it sent, after it was protected and before the datagram goes out | plaintext RTP the engine **accepted**, and what the engine **sent** the seat |
 
 The X3 tap is the strictest, and deliberately so. It must never deliver ciphertext (the agency has
@@ -3844,7 +3942,7 @@ unsignalled source. See [Lawful interception](lawful-interception.md).
 The `Forward` fast path counts its own drops. A `Redirect` endpoint does not: the datapath counts the
 datagram as received and hands it on, and admission is decided by the consumer. So every consumer —
 the media pipeline and its companion RTCP relays, the SDES and DTLS bridges, the conference (audio
-and text), the text relay, the fax relay and the WebSocket takeover — reports each datagram through
+and text), the text relay, the fax relay and terminal and the WebSocket takeover — reports each datagram through
 `ingress::Ingress::record`, and `packets_dropped` means the same thing whichever path a leg is on.
 Before this, only the SDES bridge counted, so a locally answered leg whose peer signalled an address
 it never sent from ended with `packets_in` climbing, nothing sent and `packets_dropped: 0` — a number
