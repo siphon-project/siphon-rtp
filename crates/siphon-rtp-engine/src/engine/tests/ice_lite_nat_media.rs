@@ -1181,16 +1181,42 @@ async fn dtls_across_pairs(
     (session, relay_addr, tasks)
 }
 
+/// Why [`dtls_caller_switching_before_its_handshake`] returned no rig.
+#[derive(Debug)]
+enum DtlsShimFailure {
+    /// The caller's own side of the handshake did not key within 5 s.
+    CallerHandshakeTimedOut,
+    /// The caller keyed but the engine did not: `TimedOut` after 5 s, or `Gone` when the leg left
+    /// the bridge.
+    EngineUnkeyed(crate::dtls_bridge::KeyWait),
+}
+
+impl std::fmt::Display for DtlsShimFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CallerHandshakeTimedOut => {
+                formatter.write_str("the caller's side of the handshake did not key within 5 s")
+            }
+            Self::EngineUnkeyed(wait) => {
+                write!(
+                    formatter,
+                    "the caller keyed but the engine did not ({wait:?})"
+                )
+            }
+        }
+    }
+}
+
 /// A NATed DTLS-SRTP caller nominates its first pair, then (with `switch`) nominates a second one of
 /// higher priority before its handshake, and runs the whole handshake from the pair it is on, as a
-/// browser does. Returns the call's rig once the **engine** is keyed, or `None` if it was not in
-/// time. With `hold_final_flight` the shim forwards the caller's final flight only after the caller
-/// side has finished, the order a loaded runner produces.
+/// browser does. Returns the call's rig once the **engine** is keyed, or why not. With
+/// `hold_final_flight` the shim forwards the caller's final flight only after the caller side has
+/// finished, the order a loaded runner produces.
 async fn dtls_caller_switching_before_its_handshake(
     call_id: &'static str,
     switch: bool,
     hold_final_flight: bool,
-) -> Option<Rig> {
+) -> Result<Rig, DtlsShimFailure> {
     let engine = engine_with_dispatcher();
     let bind = |octet| async move {
         Arc::new(
@@ -1256,20 +1282,25 @@ async fn dtls_caller_switching_before_its_handshake(
     // The caller is the DTLS server: it is keyed on the engine's Finished, one flight before the
     // engine, and its own final flight may still sit in the shim's relay socket. The shim stays up
     // until the engine holds its key, or that flight is lost with the aborted forwarder and the
-    // engine never keys (it waits for the caller's Finished, as it must).
-    let engine_keyed = engine
-        .bridge()
-        .dtls()
-        .wait_for_key(near, Duration::from_secs(5))
-        .await;
+    // engine never keys (it waits for the caller's Finished, as it must). A caller that never keyed
+    // has no flight to wait for.
+    let keyed = match handshake {
+        Ok(leg) => match engine
+            .bridge()
+            .dtls()
+            .wait_for_key(near, Duration::from_secs(5))
+            .await
+        {
+            crate::dtls_bridge::KeyWait::Keyed => Ok(leg),
+            other => Err(DtlsShimFailure::EngineUnkeyed(other)),
+        },
+        Err(_) => Err(DtlsShimFailure::CallerHandshakeTimedOut),
+    };
     for task in tasks {
         task.abort();
     }
-    let leg = handshake.ok()?;
-    if engine_keyed != crate::dtls_bridge::KeyWait::Keyed {
-        return None;
-    }
-    Some(Rig {
+    let leg = keyed?;
+    Ok(Rig {
         engine,
         call_id,
         a: Phone::new(sending, engine_near, Some(leg), 0x0A0A_0A0A),
@@ -1285,7 +1316,9 @@ async fn a_dtls_caller_that_stays_on_its_pair_keys_through_the_shim() {
     // Control for the switch below: the same rig and shim, no switch.
     let mut rig = dtls_caller_switching_before_its_handshake("dtls-no-switch", false, false)
         .await
-        .expect("the handshake keys on the pair the caller nominated");
+        .unwrap_or_else(|failure| {
+            panic!("the handshake keys on the pair the caller nominated: {failure}")
+        });
     assert_eq!(rig.kind(), PipelineKind::DtlsOfferer);
     assert_heard_both_ways(&mut rig, "no switch").await;
 }
@@ -1297,7 +1330,9 @@ async fn a_dtls_caller_whose_final_flight_reaches_the_engine_after_its_own_keyin
     // the caller's handshake has returned; the engine must still key, on the pair switched to.
     let mut rig = dtls_caller_switching_before_its_handshake("dtls-late-flight", true, true)
         .await
-        .expect("the engine keys once the caller's final flight reaches it");
+        .unwrap_or_else(|failure| {
+            panic!("the engine keys once the caller's final flight reaches it: {failure}")
+        });
     let near = near_path(&rig).0;
     assert!(
         rig.engine.bridge().dtls().has_key(near),
@@ -1361,7 +1396,9 @@ async fn a_dtls_caller_that_switches_pair_before_its_handshake_keys_on_the_new_p
     // DTLS checks the caller's certificate against the signalled fingerprint on the moved path.
     let mut rig = dtls_caller_switching_before_its_handshake("dtls-switch", true, false)
         .await
-        .expect("the handshake keys on the pair the caller switched to");
+        .unwrap_or_else(|failure| {
+            panic!("the handshake keys on the pair the caller switched to: {failure}")
+        });
     let moved = rig.a.socket.local_addr().expect("moved addr");
     assert_eq!(near_path(&rig).1, Some(moved));
     assert_heard_both_ways(&mut rig, "after the switch").await;

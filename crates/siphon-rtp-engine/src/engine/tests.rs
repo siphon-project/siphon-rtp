@@ -15819,10 +15819,11 @@ async fn peer_dtls_handshake_server(
     engine_fingerprint: &sdp::Fingerprint,
 ) -> siphon_rtp_srtp::leg::SecureLeg {
     let _ = peer_addr;
-    // The peer is the DTLS **server** here, so it owns the last flight (RFC 6347 §4.2.4) and its
-    // session keeps answering repeats until the engine has clearly completed — the previous stack
-    // could not do that at all, which is what made `a_dtls_participant_joins_a_conference...` flake:
-    // the peer keyed, its flight 6 was discarded with the transport, and the engine waited forever.
+    // The peer is the DTLS **server** here, so it owns the last flight (RFC 6347 §4.2.4). It returns
+    // as soon as it is keyed, with that flight sent but not yet known to have arrived: nothing here
+    // answers the engine's repeat of its own flight afterwards (see `drive_peer_dtls`). A caller
+    // that routes the flight through anything more than the socket, such as a relay, must keep that
+    // path up until the engine is keyed, or the flight can be lost and the engine waits forever.
     drive_peer_dtls(
         socket,
         engine_far,
