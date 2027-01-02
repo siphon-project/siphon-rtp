@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use siphon_rtp_datapath::{Datapath, EndpointId, SourceFilter};
+use siphon_rtp_datapath::{Datapath, EndpointId, FlowAction, SourceFilter};
 use siphon_rtp_proto::{CmdResult, Event, JoinEndReason};
 use siphon_rtp_srtp::leg::SecureLeg;
 
@@ -291,7 +291,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             (surrendered.far_leg.clone(), 1, 0)
         };
         let held = &surrendered.held[gate_index];
-        let destination = surrendered.held[toward_party].destination;
+        let held_toward = &surrendered.held[toward_party];
+        let destination = held_toward.destination;
+        // The party's RTCP port, where the relay's own RTCP was going (the address its RTCP last
+        // came from), so the `BYE` goes where the reports did.
+        let rtcp_destination = held_toward.rtcp.map(|(_, destination)| destination);
         // The party sees the relay's stream end and the call's own begin (RFC 3550 §6.3.7).
         let wire = {
             let ssrc = Some(surrendered.held[toward_party].next.ssrc);
@@ -302,7 +306,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         };
         if let Some(wire) = wire {
-            self.send_goodbye_wire(leg, destination, &wire).await;
+            self.send_goodbye_wire(leg, (destination, rtcp_destination), &wire)
+                .await;
         }
         self.put_back_on_local_pipeline(
             call_id,
@@ -330,6 +335,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         restored: Restored,
     ) -> bool {
         let endpoint = leg.rtp.id;
+        // The relay carried a leg's separate RTCP port (`join_leg/host_rtcp.rs`) and its actor is
+        // gone: the port is parked, as `conference_seat` parks one, so nothing of it is routed to
+        // an actor that no longer exists. The pipeline built below takes the port over if it
+        // handles RTCP on it.
+        if let Some(rtcp) = leg.rtcp {
+            if let Err(error) = self.datapath.install_flow(rtcp.id, FlowAction::Drop) {
+                tracing::warn!(target: "siphon_rtp::media", call_id, %error, "a call leaving a join could not park its RTCP port");
+            }
+        }
         let Some(instance) = self.calls.get_mut(call_id).map(|mut call| {
             self.set_pipeline(&mut call, PipelineKind::Passthrough);
             // A single-leg pipeline is built from a call with no far codec, and records it after.

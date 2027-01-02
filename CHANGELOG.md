@@ -7,6 +7,32 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`join_leg` joins a host whose kept leg keeps a separate RTCP port.** A desk phone or trunk caller
+  without `a=rtcp-mux` was refused `join-leg-rtcp-not-muxed` even as the host, so no browser could be
+  joined to it. The relay now carries the host's RTCP port both ways (RFC 3550 section 7.1): its
+  reports go to the browser as SRTCP under the relay's own sender SSRC (section 6.4.1), the browser's
+  go to the host's RTCP port rather than its RTP port. The refusal stays for the lender only (RFC 8834
+  section 5.1.1). An unjoin parks the port. An ICE selection of a leg a companion RTCP relay sends to
+  now moves that relay too.
+  The port is gated by the host's RTP: RTCP is admitted only from the IP the RTP has locked to under
+  an open gate (a symmetric or ICE host no longer takes a stranger's datagram on the port), a plain
+  host is heard before its port is learned only on the SSRC its RTP latched on and after it only from
+  the learned address (SRTCP authentication for a keyed host, RFC 4961), never for an `asymmetric`
+  host, and the port is learned again if the RTP latch follows a rebind to another address (the IP or
+  only the port). A hold never aims it at `0.0.0.0`, a re-offer that moves only the RTCP address or
+  drops the port for `a=rtcp-mux` is refused `join-leg-address-changed`, and a DTLS host with a
+  separate RTCP port is refused `join-leg-dtls-rtcp-not-muxed`. A failed join gives a kernel-relayed
+  two-party host its RTCP rules back; a bridged two-leg host is stopped and the failure names it.
+- **A companion RTCP relay carries RTCP only.** A datagram that is not RTCP (RFC 5761 section 4) on
+  the RTCP port of a party is dropped and counted, where it was sealed under the other leg's key as
+  RTP, and a source that fails the gates is refused before that, so it no longer counts as a sign of
+  life. This also applies to calls that are not joined: the capture-owned relays drop non-RTCP too,
+  the RTCP of a symmetric SrtpMedia or held-DTLS party is dropped until its RTP has locked, the plain
+  peer of a held or released secure party is heard on its own SSRC and then only from the learned
+  port, and the DTLS offerer's plain RTCP port drops non-RTCP.
+
 ## [1.16.0] — 2027-01-02
 
 ### Added

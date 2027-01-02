@@ -22,7 +22,8 @@ use crate::plain_tap::PlainTaps;
 use crate::reply_latch::SymmetricLatch;
 use crate::x3::X3Taps;
 
-use super::{Direction, Ingress, MediaCall, Outbound};
+use super::{is_rtcp_datagram, Direction, Ingress, MediaCall, Outbound};
+use crate::ingress::{Refusal, RefusalContext};
 use siphon_rtp_datapath::RxPacket;
 
 /// What a direction of a held call keeps of its party's reports ([`Direction::place_report`]).
@@ -158,6 +159,8 @@ pub struct HeldBack {
     pub ingress: (EndpointId, SourceFilter),
     /// The direction's ingress taps.
     pub taps: HeldTaps,
+    /// Where RTCP toward the party goes when it keeps RTCP on a port of its own, as it stood.
+    pub rtcp: Option<(EndpointId, SocketAddr)>,
 }
 
 impl Direction {
@@ -212,6 +215,38 @@ impl Direction {
         if held.rtcp.is_some() {
             self.rtcp_out = held.rtcp;
         }
+    }
+
+    /// RFC 4961 symmetric RTCP: the party this direction sends to keeps its RTCP port at `source`,
+    /// where an RTCP datagram of its own came from. The caller has checked the proof. Learned once
+    /// for as long as the party's RTP stays on the address it had then (`rtp_source`, the address its
+    /// RTP latched on; the RTCP source's own when RTP has not latched): a later source moves nothing,
+    /// and an RTP latch that moved to another address (a NAT rebind of the IP or only of the port,
+    /// which the RTP latch followed on the same SSRC) frees the port to be learned again under the
+    /// same proof (docs/security-and-nat.md §4 layer 3). A
+    /// direction with no RTCP port of its own to send to keeps none, and a source that names no
+    /// place moves nothing.
+    pub(super) fn follow_rtcp_source(
+        &mut self,
+        source: SocketAddr,
+        rtp_source: Option<SocketAddr>,
+    ) {
+        if self.rtcp_learned_for.is_some() || !is_real_address(&source) {
+            return;
+        }
+        if let Some((_, destination)) = self.rtcp_out.as_mut() {
+            *destination = source;
+            self.rtcp_learned_for = Some(rtp_source.unwrap_or(source));
+        }
+    }
+
+    /// Whether `plaintext` is RTCP for a party that keeps RTCP on a port of its own whose address
+    /// names no place: a hold's `0.0.0.0` (RFC 3264 §8.4) or one not learned yet. Such RTCP goes
+    /// nowhere, and never to the party's RTP port (RFC 5761 §5.1.1).
+    pub(super) fn rtcp_has_no_place(&self, plaintext: &[u8]) -> bool {
+        self.rtcp_out.is_some_and(|(_, destination)| {
+            (64..=95).contains(&(plaintext[1] & 0x7f)) && !is_real_address(&destination)
+        })
     }
 
     /// Place the RTCP compound of this direction's party, which leaves under the SSRC the bridge
@@ -305,6 +340,7 @@ impl Direction {
                 cycles: self.egress_cycles,
             },
             destination: self.egress_dst,
+            rtcp: self.rtcp_out,
             ingress: (self.ingress_endpoint, self.accepted_source),
             taps: HeldTaps {
                 x3: std::mem::take(&mut self.x3),
@@ -377,27 +413,142 @@ impl MediaCall {
         let Some(relay) = self.rtcp.get(relay) else {
             return Ingress::Refused;
         };
-        let direction = match relay.from_caller {
-            Some(true) => Some(&mut self.a_to_b),
-            Some(false) => Some(&mut self.b_to_a),
-            None => None,
+        let from_caller = relay.from_caller;
+        let (direction, mut toward, learns) = match from_caller {
+            Some(true) => (Some(&mut self.a_to_b), Some(&mut self.b_to_a), self.latch.0),
+            Some(false) => (Some(&mut self.b_to_a), Some(&mut self.a_to_b), self.latch.1),
+            None => (None, None, false),
         };
-        let held = |direction: &&mut Direction| !matches!(direction.reports, HeldReports::NotHeld);
-        let Some(direction) = direction.filter(held) else {
-            return relay.relay_gated(relay.egress_dst, packet, &self.call_id, out, None);
+        // The RTP of the party this RTCP is of: where it may come from (see `RtpLock`).
+        let lock = direction.as_ref().map(|direction| RtpLock {
+            gate: direction.accepted_source,
+            locked: direction.source_latch.source().map(|source| source.ip()),
+        });
+        let refused = |gate, relay: &super::RtcpRelay| {
+            relay.refusals.log(
+                Refusal::UnsignalledSource,
+                RefusalContext {
+                    component: "media-pipeline rtcp",
+                    call_id: &self.call_id,
+                    endpoint: relay.ingress_endpoint,
+                    source: packet.source,
+                    expected: gate,
+                },
+            );
+            Ingress::Refused
         };
-        let mut renamed = std::mem::take(&mut direction.rtcp_scratch);
-        let mut commit = None;
-        let index = out.len();
-        let held = HeldRelay {
-            direction: &*direction,
-            renamed: &mut renamed,
-            commit: &mut commit,
+        // The gates first: a source that has not passed them is refused, which is no sign of life,
+        // whatever it sends (a spray of strangers must not hold an idle call open).
+        if let Some(lock) = lock.filter(|lock| !lock.admits(packet.source.ip())) {
+            return refused(lock.gate, relay);
+        }
+        if !relay.accepted_source.accepts(packet.source.ip()) {
+            return refused(relay.accepted_source, relay);
+        }
+        // Only RTCP goes through here (RFC 5761 §4, RFC 7983): an RTP-shaped datagram from a source
+        // the gates admit is dropped, counted, never sealed under a key that vouches for the engine.
+        if !is_rtcp_datagram(&packet.data) {
+            return Ingress::DroppedFromPeer;
+        }
+        // A party learned at one RTP address and since moved to another by the RTP latch (same SSRC:
+        // a NAT rebind of the IP or of the port) may have its RTCP port learned again.
+        let rtp_source = direction
+            .as_ref()
+            .and_then(|direction| direction.source_latch.source());
+        if let (Some(toward), Some(rtp_source)) = (toward.as_deref_mut(), rtp_source) {
+            if toward
+                .rtcp_learned_for
+                .is_some_and(|learned| learned != rtp_source)
+            {
+                toward.rtcp_learned_for = None;
+            }
+        }
+        // What proves a datagram is the party's own RTCP: the SRTCP authentication of a keyed party,
+        // else the sender SSRC of its first report being the SSRC its RTP latched on (RFC 3550
+        // §6.4.1). The datagram that proves it is the one that teaches the port (RFC 4961), and once
+        // taught a plain party's RTCP comes from that address only, as its RTP does past the latch.
+        // A party that does not learn (`asymmetric`) keeps the gate alone, and a port the relay
+        // does not learn (no RTCP port of its own to send to) is gated as before.
+        let keyed = relay.secure_ingress.is_some()
+            || matches!(relay.secure_pending, Some(super::SecureSide::Ingress));
+        let teaches = learns
+            && toward
+                .as_ref()
+                .is_some_and(|toward| toward.rtcp_out.is_some());
+        let ssrc_proof = direction.as_ref().is_some_and(|direction| {
+            direction
+                .source_latch
+                .ssrc()
+                .zip(first_report_sender(&packet.data))
+                .is_some_and(|(latched, sender)| latched == sender)
+        });
+        if teaches && !keyed {
+            let learned = toward.as_ref().and_then(|toward| {
+                toward
+                    .rtcp_learned_for
+                    .and(toward.rtcp_out.map(|(_, address)| address))
+            });
+            // A party that has sent no RTP has no SSRC to prove (it only receives, and its receiver
+            // reports are its RTCP): it is heard on the gates, and cannot teach its port.
+            let sent_rtp = direction
+                .as_ref()
+                .is_some_and(|direction| direction.source_latch.ssrc().is_some());
+            let admitted = match learned {
+                Some(address) => address == packet.source,
+                None => ssrc_proof || !sent_rtp,
+            };
+            if !admitted {
+                relay.refusals.log(
+                    Refusal::NewSource,
+                    RefusalContext {
+                        component: "media-pipeline rtcp",
+                        call_id: &self.call_id,
+                        endpoint: relay.ingress_endpoint,
+                        source: packet.source,
+                        expected: relay.accepted_source,
+                    },
+                );
+                return Ingress::Refused;
+            }
+        }
+        let proven = teaches && (keyed || ssrc_proof);
+        // A held direction places its reports under the totals the bridge had relayed; a direction
+        // that re-originates the stream (a transcode, as the muxed port's own path) sends them under
+        // its egress SSRC, which the receiver reads the stream by (RFC 3550 §6.4.1). A direction that
+        // forwards the stream verbatim (`relay_only`) leaves the report as it came. Only the sender
+        // SSRC is renamed: a translator that transcodes should also rewrite a sender report's RTP
+        // timestamp and packet/octet counts to the stream it sends (RFC 3550 §7.2), which the muxed
+        // port's own non-held path does not do either, so this path matches it and leaves them as
+        // received.
+        let renames = |direction: &&mut Direction| {
+            !matches!(direction.reports, HeldReports::NotHeld) || !direction.relay_only
         };
-        let verdict = relay.relay_gated(relay.egress_dst, packet, &self.call_id, out, Some(held));
-        direction.rtcp_scratch = renamed;
-        if out.len() > index {
-            direction.queue_report(index, commit);
+        let verdict = match direction.filter(renames) {
+            None => relay.relay_gated(relay.egress_dst, packet, &self.call_id, out, None),
+            Some(direction) => {
+                let mut renamed = std::mem::take(&mut direction.rtcp_scratch);
+                let mut commit = None;
+                let index = out.len();
+                let held = HeldRelay {
+                    direction: &*direction,
+                    renamed: &mut renamed,
+                    commit: &mut commit,
+                };
+                let verdict =
+                    relay.relay_gated(relay.egress_dst, packet, &self.call_id, out, Some(held));
+                direction.rtcp_scratch = renamed;
+                if out.len() > index {
+                    direction.queue_report(index, commit);
+                }
+                verdict
+            }
+        };
+        // Symmetric RTCP (RFC 4961): the party's own RTCP, admitted and proven above, says where its
+        // RTCP port is. The reverse direction's RTCP follows it, on the port the party keeps it on.
+        if verdict == Ingress::Accepted && proven {
+            if let Some(toward) = toward {
+                toward.follow_rtcp_source(packet.source, rtp_source);
+            }
         }
         verdict
     }
@@ -452,6 +603,47 @@ impl MediaCall {
         self.derive_x3_toward();
         held
     }
+}
+
+/// Where the RTP of the party an RTCP port belongs to is, which an open gate holds its RTCP to.
+///
+/// RTCP never latches a source of its own at the RTP latch (RFC 3550 §8: the reply follows the
+/// stream); it is read against where the RTP is locked. A leg whose RTP gate is open
+/// (`SourceFilter::Any`, a symmetric leg) admits RTCP only from the IP its RTP has locked to, and
+/// from nowhere before it has: a stranger who sprays the port beside the media would otherwise be
+/// relayed, sealed under a key that vouches for the engine and not for him
+/// (docs/security-and-nat.md §4 layers 2 and 3). Every other gate (the signalled `Exact` address, a
+/// subnet for a carrier that splits RTP and RTCP across nearby addresses, the pair an ICE agent
+/// selected) applies to RTCP as it does to RTP.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RtpLock {
+    /// The gate in force on the party's RTP ingress.
+    pub(crate) gate: SourceFilter,
+    /// The IP the party's RTP ingress latched, once it has.
+    pub(crate) locked: Option<std::net::IpAddr>,
+}
+
+impl RtpLock {
+    /// Whether RTCP from `source` is from where the party's RTP is.
+    pub(crate) fn admits(self, source: std::net::IpAddr) -> bool {
+        match self.gate {
+            SourceFilter::Any => self.locked == Some(source),
+            gate => gate.accepts(source),
+        }
+    }
+}
+
+/// The sender SSRC of the first report (SR or RR) of an RTCP compound (RFC 3550 §6.4.1), the SSRC
+/// the party's RTP is read by.
+fn first_report_sender(compound: &[u8]) -> Option<u32> {
+    let header = compound.get(..8)?;
+    matches!(header[1], 200 | 201)
+        .then(|| u32::from_be_bytes([header[4], header[5], header[6], header[7]]))
+}
+
+/// Whether `address` names a place (not `0.0.0.0` or port 0, the old-style hold of RFC 3264 §8.4).
+pub(crate) fn is_real_address(address: &SocketAddr) -> bool {
+    !address.ip().is_unspecified() && address.port() != 0
 }
 
 #[cfg(test)]

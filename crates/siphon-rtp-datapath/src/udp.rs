@@ -570,6 +570,14 @@ impl Default for UdpLoopbackDatapath {
 }
 
 impl UdpLoopbackDatapath {
+    /// The flow in force on `endpoint`, or `None` when none was installed (or it was removed): what
+    /// the backend does with a datagram arriving there. For diagnostics and for tests that must tell
+    /// a parked endpoint (`Drop`) from one still routed to an owner that is gone (`Redirect`).
+    #[must_use]
+    pub fn flow_action(&self, endpoint: EndpointId) -> Option<FlowAction> {
+        self.inner.flows.get(&endpoint).map(|flow| *flow)
+    }
+
     /// Create an empty, unbounded backend (no media-port cap).
     #[must_use]
     pub fn new() -> Self {

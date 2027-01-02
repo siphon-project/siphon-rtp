@@ -44,6 +44,7 @@ struct ReofferState {
     /// A's own SDES key as last settled.
     near_remote_crypto: Option<CryptoAttribute>,
     near_last_real_remote: Option<SocketAddr>,
+    near_last_real_remote_rtcp: Option<SocketAddr>,
     /// A's direction before this re-offer, put back when the re-offer is refused after it was recorded.
     near_direction: sdp::MediaDirection,
     /// A terminated DTLS-SRTP offerer, re-presented to A with the engine's own fingerprint.
@@ -113,6 +114,7 @@ impl ReofferState {
             near_local_crypto: call.near_local_crypto,
             near_remote_crypto: call.near_remote_crypto,
             near_last_real_remote: call.near_last_real_remote,
+            near_last_real_remote_rtcp: call.near_last_real_remote_rtcp,
             near_direction: call.near_direction,
             near_dtls: call.near_dtls.clone(),
             far_dtls: call.far_dtls,
@@ -275,6 +277,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if let Some(mut call) = self.calls.get_mut(call_id) {
                 call.near.remote_rtp = state.near.remote_rtp;
                 call.near_last_real_remote = state.near_last_real_remote;
+                call.near.remote_rtcp = state.near.remote_rtcp;
+                call.near_last_real_remote_rtcp = state.near_last_real_remote_rtcp;
             }
             self.restore_single_leg_direction(call_id, state);
         }
@@ -409,9 +413,7 @@ pub(super) fn moved_between(previous: Option<SocketAddr>, new: SocketAddr) -> bo
     })
 }
 
-pub(super) fn is_real_address(address: &SocketAddr) -> bool {
-    !address.ip().is_unspecified() && address.port() != 0
-}
+pub(super) use crate::media_pipeline::is_real_address;
 
 impl Call {
     /// Move A's media address to the one a re-offer signals, keeping the current one as the last real
@@ -421,6 +423,15 @@ impl Call {
             self.near_last_real_remote = Some(real);
         }
         self.near.remote_rtp = Some(address);
+    }
+
+    /// Move A's RTCP address to the one a re-offer signals, keeping the current one as the last real
+    /// one when it names a place (see [`Call::near_last_real_remote_rtcp`]).
+    fn set_near_remote_rtcp(&mut self, address: SocketAddr) {
+        if let Some(real) = self.near.remote_rtcp.filter(is_real_address) {
+            self.near_last_real_remote_rtcp = Some(real);
+        }
+        self.near.remote_rtcp = Some(address);
     }
 
     /// Record the telephone-event and comfort-noise payload types A declared.
@@ -634,7 +645,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             match party {
                 Party::Near => {
                     call.set_near_remote_rtp(info.remote_rtp);
-                    call.near.remote_rtcp = Some(info.remote_rtcp);
+                    call.set_near_remote_rtcp(info.remote_rtcp);
                     move_text_address(&mut call.near, info);
                     // A re-offer restates A's codec list, so a later `answer` negotiates against it
                     // (the guard above refused a list that drops the negotiated codec); one that

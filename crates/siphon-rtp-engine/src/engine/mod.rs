@@ -606,6 +606,9 @@ struct Call {
     /// read while `near.remote_rtp` is not real. Not checkpointed: a restored call re-learns it from
     /// its next re-offer, and a one-legged ws takeover call is not restorable at all.
     near_last_real_remote: Option<std::net::SocketAddr>,
+    /// The same for A's separate RTCP address (RFC 3605): the last real one, which a join's relay
+    /// keeps sending A's RTCP and its `BYE` to while a hold names no place for it.
+    near_last_real_remote_rtcp: Option<std::net::SocketAddr>,
     /// A DTLS-SRTP offerer the engine terminates: `Some` means the engine is A's DTLS peer and answers
     /// A with its own fingerprint, the DTLS twin of `near_local_crypto`. `None` for any other offerer,
     /// including a DTLS one whose keying is passed through to B untouched.

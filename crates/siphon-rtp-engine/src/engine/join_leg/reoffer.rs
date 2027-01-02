@@ -68,7 +68,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) -> Option<CmdResult> {
         let joined = self.joins.peer_of(call_id)?;
         let info = sdp::parse(sdp_text).ok()?;
-        let (negotiated, endpoint, previous, sdes) = {
+        let (negotiated, endpoint, previous, previous_rtcp, sdes) = {
             let call = self.calls.get(call_id)?;
             if !call.admits(client, call_id) || call.from_tag != from_tag {
                 return None;
@@ -80,6 +80,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .remote_rtp
                     .filter(is_real_address)
                     .or(call.near_last_real_remote),
+                // A leg that keeps RTCP on a port of its own is relayed to it as it was joined.
+                call.near
+                    .rtcp
+                    .and(call.near.remote_rtcp.filter(is_real_address))
+                    .or(call.near.rtcp.and(call.near_last_real_remote_rtcp)),
                 call.near_local_crypto.is_some(),
             )
         };
@@ -141,6 +146,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return refuse(
                 ADDRESS_CHANGED,
                 "the re-offer moves the leg's media address, and the join's relay keeps sending to \
+                 the old one; an address cannot change while the call is joined",
+            );
+        }
+        // The same for the RTCP port a host keeps (RFC 3605): the relay aims the host's RTCP at the
+        // address the join was made with, so a re-offer that moves only that address is refused as
+        // an RTP move is. A hold's `0.0.0.0` is no move.
+        if !self.runs_ice(endpoint)
+            && super::super::reoffer::moved_between(previous_rtcp, info.remote_rtcp)
+        {
+            return refuse(
+                ADDRESS_CHANGED,
+                "the re-offer moves the leg's RTCP address, and the join's relay keeps sending to \
                  the old one; an address cannot change while the call is joined",
             );
         }
