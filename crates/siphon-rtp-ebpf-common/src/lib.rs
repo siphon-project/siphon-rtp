@@ -16,6 +16,9 @@
 /// latch state machine) shared by the in-kernel XDP_TX fast path and its host-side tests/benches.
 pub mod rewrite;
 
+/// The RTP streams an ICE path carries, which a later nomination's move must continue.
+pub mod ice_streams;
+
 /// Pure RFC 3550 §A.1-style forward-gap RTP loss estimate, shared by the in-kernel XDP_TX fast path
 /// and the UDP-loopback backend so a plain relay leg reports inbound network loss to the CDR.
 pub mod loss;
@@ -81,9 +84,10 @@ pub struct FlowKey {
 /// Value in the `FLOWS` map: the relay rule plus its mutable in-kernel latch state.
 ///
 /// The configured fields (`source_*`, `out_*`, policies) are written by the loader; the `latched_*`
-/// fields are updated in-kernel as the peer's real source is learned (symmetric RTP).
+/// fields are updated in-kernel as the peer's real source is learned (symmetric RTP). The default is
+/// all zeroes: an `action::DROP` flow, no gate, no latch, no ICE.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct FlowAction {
     /// One of [`action`].
     pub kind: u8,
@@ -134,6 +138,22 @@ pub struct FlowAction {
     /// (docs/security-and-nat.md §4 layer 3). Zero otherwise. Appended, so every earlier offset is
     /// unchanged; it makes the value 8-aligned.
     pub superseded_until_ns: u64,
+    /// On an ICE flow a later nomination proposes to move (docs/security-and-nat.md §4 layer 4): the
+    /// proposed source's IPv4 in **host** order, valid while `ice_pending_budget != 0`. A datagram the
+    /// layer-4 gate refuses from exactly this transport goes up to userspace (the `redirect_queue`)
+    /// instead of being dropped, so the shared engine can judge whether it commits the move. Zero
+    /// otherwise. Appended, so every earlier offset is unchanged.
+    pub ice_pending_ipv4: u32,
+    /// The proposed source's port in **host** order, beside `ice_pending_ipv4`.
+    pub ice_pending_port: u16,
+    /// How many more refused datagrams from the proposed source may go up to userspace
+    /// ([`ice_pending_admit`](crate::ice_streams::ice_pending_admit)); the kernel counts it down and
+    /// drops the rest. Userspace grants it with each proposal. Zero: no move is proposed.
+    pub ice_pending_budget: u8,
+    /// Non-zero when the kernel keeps this ICE flow's carried RTP streams in `ICE_STREAMS`
+    /// ([`IceStreams`](crate::ice_streams::IceStreams)), updated on every datagram the layer-4 gate
+    /// accepts, so a move by media stream continuation can be judged.
+    pub ice_track_streams: u8,
 }
 
 // --- TURN channel-relay fast path (docs/security-and-nat.md §11, M-T8) -----------------------
@@ -338,7 +358,9 @@ mod tests {
 
     #[test]
     fn flow_action_abi_is_stable() {
-        assert_eq!(size_of::<FlowAction>(), 48);
+        // #731 appended the later-nomination pending source, its budget and the stream-tracking
+        // flag: size 48 -> 56, alignment unchanged, every earlier field keeps its offset.
+        assert_eq!(size_of::<FlowAction>(), 56);
         assert_eq!(align_of::<FlowAction>(), 8);
         assert_eq!(offset_of!(FlowAction, kind), 0);
         assert_eq!(offset_of!(FlowAction, source_ipv4), 4);
@@ -353,6 +375,10 @@ mod tests {
         assert_eq!(offset_of!(FlowAction, rtcp_to_userspace), 36);
         assert_eq!(offset_of!(FlowAction, reserved), 37);
         assert_eq!(offset_of!(FlowAction, superseded_until_ns), 40);
+        assert_eq!(offset_of!(FlowAction, ice_pending_ipv4), 48);
+        assert_eq!(offset_of!(FlowAction, ice_pending_port), 52);
+        assert_eq!(offset_of!(FlowAction, ice_pending_budget), 54);
+        assert_eq!(offset_of!(FlowAction, ice_track_streams), 55);
     }
 
     #[test]

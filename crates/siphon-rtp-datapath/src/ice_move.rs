@@ -88,16 +88,12 @@ pub struct IceMoveCounters {
 /// reordering at the move.
 pub const ICE_MOVE_PROBES_PER_PROPOSAL: u8 = 8;
 
-/// How many distinct RTP streams (SSRCs, RFC 3550 §8) the current path of a
-/// [`IceMoveAuthority::Media`] endpoint remembers, so a move continues any of them: audio, video, its
-/// retransmission stream, a probe stream (BUNDLE, RFC 9143). Learned from what the gate accepted on the
-/// path; once full, no more are learned.
-pub const ICE_MOVE_STREAMS: usize = 8;
-
-/// How far ahead of the last sequence number the path carried on a stream a packet may be and still
-/// continue it (RFC 3550 §A.1 `MAX_DROPOUT`): a minute of 20 ms audio. A packet behind it, or further
-/// ahead, does not continue the stream and cannot commit a move.
-pub const ICE_MOVE_SEQUENCE_WINDOW: u16 = 3_000;
+// How many streams a path remembers (`ICE_MOVE_STREAMS`), how far ahead a packet may continue one
+// (`ICE_MOVE_SEQUENCE_WINDOW`) and the arithmetic (`continues_stream`) are the kernel's own, so both
+// datapaths judge a move by one definition.
+pub use siphon_rtp_ebpf_common::ice_streams::{
+    continues_stream, IceStreams, ICE_MOVE_SEQUENCE_WINDOW, ICE_MOVE_STREAMS,
+};
 
 /// One RTP stream the current path of an [`IceMoveAuthority::Media`] endpoint carries: its SSRC and
 /// the last sequence number the path carried on it, which a move must continue (RFC 3550 §8, §A.1).
@@ -117,11 +113,19 @@ pub fn rtp_media_stream(datagram: &[u8]) -> Option<(u32, u16)> {
     Some((ssrc, u16::from_be_bytes([datagram[2], datagram[3]])))
 }
 
-/// Whether sequence number `sequence` continues a stream whose last one was `last`: ahead of it by at
-/// most [`ICE_MOVE_SEQUENCE_WINDOW`], modulo 2^16.
+/// The streams a datapath-kept [`IceStreams`] table holds, in the engine's form: the first of the
+/// returned slots (the count, at most [`ICE_MOVE_STREAMS`] whatever the table says).
 #[must_use]
-pub fn continues_stream(last: u16, sequence: u16) -> bool {
-    (1..=ICE_MOVE_SEQUENCE_WINDOW).contains(&sequence.wrapping_sub(last))
+pub fn ice_move_streams(streams: &IceStreams) -> ([IceMoveStream; ICE_MOVE_STREAMS], usize) {
+    let mut carried = [IceMoveStream::default(); ICE_MOVE_STREAMS];
+    let count = usize::from(streams.count).min(ICE_MOVE_STREAMS);
+    for (slot, stream) in carried.iter_mut().enumerate().take(count) {
+        *stream = IceMoveStream {
+            ssrc: streams.ssrcs[slot],
+            last_sequence: streams.sequences[slot],
+        };
+    }
+    (carried, count)
 }
 
 /// How many distinct sources of a refused later nomination an endpoint logs; refusals past them are
@@ -524,6 +528,19 @@ impl IceMoveState {
         generation: u64,
         now: u64,
     ) -> IceMoveVerdict {
+        let (carried, count) = self.carried_streams();
+        self.try_commit_against((source, datagram), generation, now, &carried[..count])
+    }
+
+    /// [`Self::try_commit`] against `carried`, the streams the path carries as the backend's datapath
+    /// keeps them (the XDP kernel's `ICE_STREAMS` table) rather than this state's own.
+    pub fn try_commit_against(
+        &mut self,
+        (source, datagram): (SocketAddr, &[u8]),
+        generation: u64,
+        now: u64,
+        carried: &[IceMoveStream],
+    ) -> IceMoveVerdict {
         let Some(proposal) = self.proposal else {
             return IceMoveVerdict::None;
         };
@@ -531,14 +548,13 @@ impl IceMoveState {
             self.proposal = None;
             return IceMoveVerdict::Withdrawn;
         }
-        let (carried, count) = self.carried_streams();
         if !ice_move_confirmed(
             &proposal,
             (source, datagram),
             generation,
             self.last_move,
             now,
-            &carried[..count],
+            carried,
         ) {
             return IceMoveVerdict::Pending;
         }
