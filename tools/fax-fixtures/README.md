@@ -50,3 +50,13 @@ addresses) as a pcap of what each side sent. The pcap is checked and then discar
 | `v2-ecm-ctc` | 2 | on | MH, MR, MMR; ECM frame 3 lost five times (four PPRs, then CTC) |
 
 All cases use transferred TCF (T.38 Annex D) and offer V.17, V.29 and V.27ter.
+
+## Page and TIFF oracles
+
+These run outside the container, on any machine with Pillow and ImageMagick 7.
+
+| Script | Writes or checks |
+| --- | --- |
+| `raster_digest.py source.tif OUT` | `source-rows.txt`: Pillow's digest of every row of `source.tif`, the rows the T.4/T.6 tests decode to. |
+| `tiff_variants.sh OUT` | `tests/fixtures/tiff/`: rows 1700 to 2199 of the first page written by libtiff (via ImageMagick and Pillow) as MH big-endian at 204 x 98, MMR `FillOrder` 2 in cm, and MR. The TIFF reader's third-party inputs. |
+| `check_written.py written.tif source.tif` | Checks the file our TIFF writer wrote (`tests/fixtures/tiff/written.tif`): one strip per page, Pillow and ImageMagick decode the same rows, the clean pages are the source's, and the repaired page differs only in rows that repeat the row above. Run it whenever the test writes the file again (`SIPHON_RTP_FAX_WRITE_FIXTURES=1`). |

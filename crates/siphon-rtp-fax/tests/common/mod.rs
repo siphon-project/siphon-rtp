@@ -1,6 +1,7 @@
 //! Shared by the tests that replay the spandsp T.38 fixture sessions.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod raster;
 pub mod tiff;
 
 use std::collections::BTreeMap;

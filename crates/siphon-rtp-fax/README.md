@@ -11,7 +11,9 @@ in and out, what they send paced onto the wire at the rate a modem would send it
 asking for each page's data as it is about to go out.
 
 The page data itself is coded and decoded here too: T.4 MH and MR and T.6 MMR, rows in and out,
-with the copy quality a receiver answers a page with.
+with the copy quality a receiver answers a page with. And TIFF Class F both ways: received pages
+written as a file (one strip per page, damaged lines repaired), and the pages of a file to send read
+under a strict profile and coded the way the receiver allows.
 
 Encoded with BASIC-ALIGNED PER (ITU-T X.691), as T.38 clause 7.1 specifies. Decoding borrows from
 the datagram and allocates nothing. Dependency-light (only `thiserror`). Zero C.

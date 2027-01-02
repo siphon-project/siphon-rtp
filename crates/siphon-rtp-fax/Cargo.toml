@@ -30,6 +30,10 @@ harness = false
 name = "t4_codec"
 harness = false
 
+[[bench]]
+name = "tiff_page"
+harness = false
+
 # Deterministic instruction-count gate (valgrind/callgrind) for the CI perf-regression gate.
 [[bench]]
 name = "fax_iai"

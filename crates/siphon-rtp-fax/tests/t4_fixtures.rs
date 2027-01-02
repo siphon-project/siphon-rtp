@@ -16,47 +16,14 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
 
 use siphon_rtp_fax::t30::Coding;
 use siphon_rtp_fax::t4::{EncoderConfig, PageDecoder, PageEncoder};
 use siphon_rtp_fax::Syntax;
 
+use common::raster::{check_rows, fixture, fnv1a64, source_digests};
+
 const WIDTH: u16 = 1728;
-
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/t38")
-        .join(name)
-}
-
-/// FNV-1a 64, as `raster_digest.py` computes it.
-fn fnv1a64(data: &[u8]) -> u64 {
-    data.iter().fold(0xcbf2_9ce4_8422_2325, |digest, &octet| {
-        (digest ^ u64::from(octet)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
-/// Pillow's digest of every row of each page.
-fn source_digests() -> Vec<Vec<u64>> {
-    let mut pages: Vec<Vec<u64>> = Vec::new();
-    for line in fs::read_to_string(fixture("source-rows.txt"))
-        .unwrap()
-        .lines()
-    {
-        let fields: Vec<&str> = line.split(' ').collect();
-        let page: usize = fields[0].parse().unwrap();
-        let first: usize = fields[1].parse().unwrap();
-        let last: usize = fields[2].parse().unwrap();
-        let digest = u64::from_str_radix(fields[3], 16).unwrap();
-        if pages.len() < page {
-            pages.resize(page, Vec::new());
-        }
-        assert_eq!(pages[page - 1].len(), first);
-        pages[page - 1].extend(std::iter::repeat_n(digest, last - first + 1));
-    }
-    pages
-}
 
 /// Decodes one page, fed in pieces of `chunk` octets the way it arrives off the line.
 fn decode(
@@ -73,13 +40,6 @@ fn decode(
     }
     let stats = decoder.finish(&mut |row| rows.push(row.to_vec())).unwrap();
     (rows, stats)
-}
-
-fn check_rows(what: &str, rows: &[Vec<u8>], digests: &[u64]) {
-    assert_eq!(rows.len(), digests.len(), "{what}: lines");
-    for (index, (row, &digest)) in rows.iter().zip(digests).enumerate() {
-        assert_eq!(fnv1a64(row), digest, "{what}: row {index}");
-    }
 }
 
 /// The bits of `data` up to the end of its RTC or EOFB, with every run of 11 or more zeros before a
@@ -162,7 +122,7 @@ fn streams() -> Vec<Stream> {
         Stream {
             what: "libtiff MMR (source.tif)".into(),
             coding: Coding::Mmr,
-            pages: common::tiff::strips(&fs::read(fixture("source.tif")).unwrap()),
+            pages: common::tiff::strips(&fs::read(fixture("t38/source.tif")).unwrap()),
         },
         Stream {
             what: "spandsp MR without ECM (v2-no-ecm)".into(),

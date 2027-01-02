@@ -11,7 +11,9 @@
 //!   the error correction mode frames, the called terminal's procedure and the sending one;
 //! - [`terminal`]: both procedures bound to a T.38 session: UDPTL datagrams in and out;
 //! - [`t4`]: the page data the procedures carry, T.4 MH and MR and T.6 MMR, decoded into rows (with
-//!   the copy quality a receiver answers with) and coded from them.
+//!   the copy quality a receiver answers with) and coded from them;
+//! - [`tiff`]: TIFF Class F, the received pages written as a file and the pages of a file to send
+//!   read and coded the way the receiver allows.
 //!
 //! All of them parse untrusted bytes off the network: decoding never panics, validates what it hands
 //! out, and borrows from the input rather than allocating.
@@ -26,6 +28,7 @@ mod per;
 pub mod t30;
 pub mod t4;
 pub mod terminal;
+pub mod tiff;
 pub mod udptl;
 
 pub use error::FaxCodecError;

@@ -280,3 +280,11 @@ path = "fuzz_targets/t30_transmitter_fuzz.rs"
 test = false
 doc = false
 bench = false
+
+# TIFF Class F files to send: the strict reader and page preparation
+[[bin]]
+name = "tiff_fuzz"
+path = "fuzz_targets/tiff_fuzz.rs"
+test = false
+doc = false
+bench = false
