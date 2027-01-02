@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.16.0] — 2027-01-02
+
 ### Added
 
 - **`siphon-rtp-fax`: a T.38 IFP and UDPTL codec, the first piece of fax termination.** A new
