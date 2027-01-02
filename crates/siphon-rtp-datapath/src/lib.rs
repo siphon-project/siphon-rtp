@@ -24,12 +24,14 @@ use bytes::Bytes;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod dscp;
+mod ice_follow;
 mod ice_move;
 pub mod pktinfo;
 pub mod udp;
 mod udp_relay;
 
 pub use dscp::{Dscp, DscpParseError};
+pub use ice_follow::{IceFollow, IceFollowHost};
 pub use ice_move::*;
 /// The SSRC-consistent latch state machine (docs/security-and-nat.md §4 layer 3) and the RTP SSRC
 /// reader it keys on, re-exported so every userspace latch runs the one definition the in-kernel fast

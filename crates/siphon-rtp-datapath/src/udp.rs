@@ -250,7 +250,7 @@ struct Inner {
     /// what a check's commit is compared against (see `udp/ice.rs`). Kept until the endpoint goes.
     ice_generation: DashMap<EndpointId, u64>,
     /// Following a later nomination (docs/security-and-nat.md §4 layer 4, "a later nomination").
-    ice_moves: ice::IceMoveTable,
+    ice_moves: crate::IceFollow,
     /// Per-endpoint **full-agent** STUN forwarding sink. Present only for endpoints promoted via
     /// [`Datapath::set_ice_agent`]; a STUN datagram on such an endpoint is forwarded here (in
     /// addition to the responder answering inbound checks) so the engine's consent checker can
@@ -690,7 +690,7 @@ impl UdpLoopbackDatapath {
             ice: DashMap::new(),
             ice_nominated: DashMap::new(),
             ice_generation: DashMap::new(),
-            ice_moves: ice::IceMoveTable::default(),
+            ice_moves: crate::IceFollow::default(),
             turn_relay: DashMap::new(),
             turn_relay_count: AtomicUsize::new(0),
             ice_events: DashMap::new(),
