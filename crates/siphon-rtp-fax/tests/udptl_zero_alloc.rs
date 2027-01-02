@@ -2,7 +2,8 @@
 //! per-datagram heap allocation** (a performance invariant): decoding borrows from the datagram, the
 //! receiver delivers slices of it, the HDLC assembler fills the one buffer it allocated up front, the
 //! T.30 parsers borrow from the frame, and the sender reuses its redundancy history buffers once they
-//! have grown to the largest IFP packet sent. A counting global allocator proves a tight loop over
+//! have grown to the largest IFP packet sent, and the T.38 link reuses its schedule and image buffer
+//! once they have held the largest signal. A counting global allocator proves a tight loop over
 //! both paths allocates nothing after warm-up. Mirrors the dsp crate's `tone_detect_zero_alloc`.
 
 #![allow(
@@ -18,7 +19,10 @@ use siphon_rtp_fax::t30::{
     FcdFrame, Fcf, Frame, ImageData, Output, PartialPageRequest, Receiver, ReceiverConfig,
     ReceiverEvent, Transmitter, TransmitterConfig, TransmitterOutput,
 };
-use siphon_rtp_fax::terminal::{LinkConfig, PageData, ReceivingConfig, ReceivingTerminal};
+use siphon_rtp_fax::terminal::{
+    LinkConfig, PageData, ReceivingConfig, ReceivingTerminal, SendingConfig, SendingEvent,
+    SendingTerminal, T38Link,
+};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType,
     Syntax, UdptlPacket, UdptlReceiver, UdptlSender,
@@ -467,4 +471,103 @@ fn the_transmitter_cuts_and_resends_ecm_blocks_without_heap_allocation() {
     assert_eq!(blocks, 2);
     // 256 frames, then the 86 asked for again, each with its 4 header octets; 3 RCP each time.
     assert_eq!(sent, (256 + 86) * (4 + 256) + 2 * 3 * 3);
+}
+
+#[test]
+fn the_sending_terminal_paces_an_ecm_block_out_without_heap_allocation() {
+    let link = LinkConfig {
+        version: 2,
+        redundancy: 2,
+        max_datagram: 400,
+    };
+    let mut terminal = SendingTerminal::new(SendingConfig {
+        link,
+        transmitter: TransmitterConfig::default(),
+    })
+    .unwrap();
+    let mut peer = T38Link::new(link);
+    let mut out = Vec::new();
+    let mut now = 0;
+    // The receiver's frames, delivered as its link paces them.
+    let answer =
+        |terminal: &mut SendingTerminal, peer: &mut T38Link, now: &mut u64, frame: Vec<u8>| {
+            peer.send_frames(&[frame], *now);
+            let mut datagram = Vec::new();
+            while let Some(at) = peer.next_deadline() {
+                *now = (*now).max(at);
+                datagram.clear();
+                peer.poll_transmit(*now, &mut datagram).unwrap();
+                terminal.receive(&datagram, *now).unwrap();
+            }
+        };
+    // Run the terminal until it has nothing due; how many datagrams it sent.
+    let run = |terminal: &mut SendingTerminal, now: &mut u64, out: &mut Vec<u8>, limit: usize| {
+        let mut sent = 0;
+        while sent < limit {
+            let Some(at) = terminal.next_deadline() else {
+                break;
+            };
+            *now = (*now).max(at);
+            terminal.tick(*now);
+            out.clear();
+            if terminal.poll_transmit(*now, out).unwrap() {
+                sent += 1;
+            }
+            // Stop at the first post-message command: the PPS waits for an answer.
+            if terminal.next_deadline().is_some_and(|at| at > *now + 2_000) {
+                break;
+            }
+        }
+        sent
+    };
+    terminal.start(now);
+    // The v2-ecm fixture receiver's DIS: V.17, fine, MR, T.6, ECM.
+    let dis = [0x20, 0x77, 0x1F, 0x23, 0x01, 0x89, 0x01, 0x01, 0x01, 0x18];
+    let frame = |fcf: Fcf, fif: &[u8]| {
+        let mut octets = Vec::new();
+        Frame {
+            final_frame: true,
+            fcf,
+            x: false,
+            fif,
+        }
+        .encode(&mut octets);
+        octets
+    };
+    answer(&mut terminal, &mut peer, &mut now, frame(Fcf::Dis, &dis));
+    run(&mut terminal, &mut now, &mut out, usize::MAX);
+    answer(&mut terminal, &mut peer, &mut now, frame(Fcf::Cfr, &[]));
+    let mut wanted = None;
+    while let Some(event) = terminal.poll_event() {
+        if let SendingEvent::PageWanted(page) = event {
+            wanted = Some(page);
+        }
+    }
+    assert_eq!(wanted, Some(1));
+    let page = vec![0x5Au8; 2 * 256 * 256];
+    assert!(terminal.supply_page(1, &page, now));
+    // The first block grows the schedule and the image buffer.
+    let first = run(&mut terminal, &mut now, &mut out, usize::MAX);
+    assert!(first > 1_500, "a whole block: {first} datagrams");
+    // Every frame of it again.
+    let mut request = PartialPageRequest::none();
+    for number in 0..=u8::MAX {
+        request.set(number, true);
+    }
+    answer(
+        &mut terminal,
+        &mut peer,
+        &mut now,
+        frame(Fcf::Ppr, request.octets()),
+    );
+    let mut sent = 0;
+    // All of it but the end, where the PPS frames are handed out (once per partial page).
+    let allocations = allocations_in(|| {
+        sent = run(&mut terminal, &mut now, &mut out, first - 20);
+    });
+    assert_eq!(sent, first - 20);
+    assert_eq!(
+        allocations, 0,
+        "{sent} datagrams of a partial page allocated {allocations} times"
+    );
 }

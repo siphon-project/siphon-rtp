@@ -8,7 +8,8 @@
 //! the FCD frame parse; the receiver taking one packet of non-ECM page data; and the receiver storing
 //! one ECM frame. Last, the receiving terminal taking one such datagram end to end (UDPTL, IFP,
 //! HDLC, the ECM block store). On the sending side, the transmitter cutting one full ECM block into
-//! its 256 FCD frames and handing them out. Building the input runs in the `setup` fn and is not
+//! its 256 FCD frames and handing them out, and the sending terminal putting one datagram of a
+//! partial page on the wire (an FCD frame's `hdlc-data` part with two secondaries). Building the input runs in the `setup` fn and is not
 //! counted. See the CI `perf-gate` job.
 
 #![allow(
@@ -26,7 +27,10 @@ use siphon_rtp_fax::t30::{
     FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig, Transmitter, TransmitterConfig,
     TransmitterOutput,
 };
-use siphon_rtp_fax::terminal::{LinkConfig, ReceivingConfig, ReceivingTerminal};
+use siphon_rtp_fax::terminal::{
+    LinkConfig, ReceivingConfig, ReceivingTerminal, SendingConfig, SendingEvent, SendingTerminal,
+    T38Link,
+};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType,
     Syntax, UdptlPacket, UdptlReceiver, UdptlSender,
@@ -427,6 +431,92 @@ fn t30_transmitter_ecm_block(input: (Transmitter, Vec<u8>)) -> (Transmitter, Vec
     (transmitter, page)
 }
 
+/// A sending terminal that negotiated ECM with the v2-ecm fixture receiver, trained, and has the
+/// first partial page of a page longer than a block queued; and the time on its clock.
+fn sending_terminal() -> (SendingTerminal, u64) {
+    let link = LinkConfig {
+        version: 2,
+        redundancy: 2,
+        max_datagram: 400,
+    };
+    let mut terminal = SendingTerminal::new(SendingConfig {
+        link,
+        transmitter: TransmitterConfig::default(),
+    })
+    .expect("valid config");
+    let mut peer = T38Link::new(link);
+    let mut now = 0;
+    let mut out = Vec::new();
+    terminal.start(now);
+    for (fcf, fif) in [
+        (
+            Fcf::Dis,
+            &[0x20, 0x77, 0x1F, 0x23, 0x01, 0x89, 0x01, 0x01, 0x01, 0x18][..],
+        ),
+        (Fcf::Cfr, &[][..]),
+    ] {
+        let mut frame = Vec::new();
+        Frame {
+            final_frame: true,
+            fcf,
+            x: false,
+            fif,
+        }
+        .encode(&mut frame);
+        peer.send_frames(&[frame], now);
+        while let Some(at) = peer.next_deadline() {
+            now = now.max(at);
+            out.clear();
+            peer.poll_transmit(now, &mut out).expect("peer datagram");
+            terminal.receive(&out, now).expect("udptl");
+        }
+        // Our answer goes out: TSI, DCS and the training check after the DIS.
+        while let Some(at) = terminal.next_deadline().filter(|&at| at <= now + 2_000) {
+            now = now.max(at);
+            terminal.tick(now);
+            out.clear();
+            terminal.poll_transmit(now, &mut out).expect("datagram");
+        }
+    }
+    while let Some(event) = terminal.poll_event() {
+        if event == SendingEvent::PageWanted(1) {
+            assert!(terminal.supply_page(1, &vec![0x5a; 256 * 256 + 1], now));
+            return (terminal, now);
+        }
+    }
+    panic!("no page asked for");
+}
+
+/// A sending terminal one datagram into its first partial page: the next one due is an FCD frame's
+/// `hdlc-data` packet with two secondaries; and the time it is due.
+fn sending_setup() -> (SendingTerminal, u64) {
+    let (mut terminal, mut now) = sending_terminal();
+    let mut out = Vec::new();
+    // The training indicator and its copies, then the first part of frame 0.
+    for _ in 0..4 {
+        now = now.max(terminal.next_deadline().expect("due"));
+        terminal.tick(now);
+        out.clear();
+        assert!(terminal.poll_transmit(now, &mut out).expect("datagram"));
+    }
+    let due = now.max(terminal.next_deadline().expect("due"));
+    (terminal, due)
+}
+
+#[library_benchmark]
+#[bench::hdlc_datagram(setup = sending_setup)]
+fn terminal_send(input: (SendingTerminal, u64)) -> SendingTerminal {
+    let (mut terminal, now) = input;
+    let mut out = Vec::with_capacity(512);
+    terminal.tick(now);
+    assert!(terminal
+        .poll_transmit(black_box(now), &mut out)
+        .expect("datagram"));
+    black_box(&out);
+    // Returned, so its drop runs outside the measurement.
+    terminal
+}
+
 library_benchmark_group!(
     name = fax;
     benchmarks = udptl_receive,
@@ -435,7 +525,8 @@ library_benchmark_group!(
         t30_receiver_page_data,
         t30_receiver_ecm_frame,
         t30_transmitter_ecm_block,
-        terminal_receive
+        terminal_receive,
+        terminal_send
 );
 
 main!(
