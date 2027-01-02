@@ -44,6 +44,7 @@ use crate::x3::X3Taps;
 
 mod both;
 pub(crate) mod both_hold;
+mod drops;
 mod handle;
 mod ice_probe;
 pub(crate) use ice_probe::IceProbeKey;
@@ -436,10 +437,7 @@ pub struct DtlsBridge<D: Datapath> {
     scratch: ScratchPool,
     /// One event per key that landed or leg that went away, for [`Self::wait_for_key`].
     key_signal: KeySignal,
-    /// Per pipeline endpoint, why the bridge dropped datagrams it counted by reason, for the
-    /// end-of-call CDR ([`Self::drop_reasons`]). Made when the leg is registered, never from a
-    /// datagram, and forgotten with the endpoint. Not in the HA checkpoint: a restored call's record
-    /// counts only what its new node dropped.
+    /// Per pipeline endpoint, the drops counted by reason for the CDR (see `drops.rs`).
     drops: DashMap<EndpointId, Arc<crate::ingress::DropReasons>>,
 }
 
@@ -1102,35 +1100,6 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             self.retire(endpoint);
         }
         announce(&self.key_signal);
-    }
-
-    /// Count a datagram the bridge dropped on `endpoint` under `reason`, on top of the datapath's
-    /// total it is also counted in.
-    fn count_drop(&self, endpoint: EndpointId, reason: crate::ingress::DropReason) {
-        self.datapath.note_dropped(endpoint);
-        // A read, never an insert: a datagram handled after its endpoint was deregistered finds no
-        // entry and cannot recreate one that nothing would remove.
-        if let Some(drops) = self.drops.get(&endpoint) {
-            drops.count(reason);
-        }
-    }
-
-    /// Why `endpoint`'s datagrams were dropped by this bridge, by reason, for the drops it counts
-    /// that way (today the media a pipeline leg receives before its handshake keys it). Read by the
-    /// end-of-call CDR before the endpoint is deregistered.
-    #[must_use]
-    pub fn drop_reasons(&self, endpoint: EndpointId) -> Vec<(&'static str, u64)> {
-        self.drops
-            .get(&endpoint)
-            .map(|drops| drops.snapshot())
-            .unwrap_or_default()
-    }
-
-    /// Endpoints holding a drop breakdown; drains to zero with the legs, like
-    /// [`Self::session_count`].
-    #[must_use]
-    pub fn drop_breakdown_count(&self) -> usize {
-        self.drops.len()
     }
 
     /// DTLS driver tasks currently owned (one per live association): the leak soak reads it, and it

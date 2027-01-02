@@ -670,19 +670,26 @@ async fn a_dtls_packet_sent_before_the_engine_is_keyed_is_counted_dropped_and_ne
         "the pre-key packet is never tapped"
     );
 
-    // The one packet refused is the pre-key one, dropped by the DTLS bridge before any owner; the
-    // takeover leg's own reasons stay empty, as it never saw it.
+    // The one packet refused is the pre-key one, dropped by the DTLS bridge before any owner, and the
+    // record names why: exactly one party carries it, as `unkeyed`, and no party another reason.
     let counted = summary_at_delete(&mut rig, "early").await;
     let dropped: u64 = counted.iter().map(|party| party.packets_dropped).sum();
     assert_eq!(
         dropped, 1,
         "the pre-key packet is counted dropped: {counted:?}"
     );
-    assert!(
-        counted
-            .iter()
-            .all(|party| party.dropped_by_reason.is_empty()),
-        "dropped before the takeover leg, which refused nothing: {counted:?}"
+    let with_reasons: Vec<_> = counted
+        .iter()
+        .filter(|party| !party.dropped_by_reason.is_empty())
+        .map(|party| party.dropped_by_reason.clone())
+        .collect();
+    assert_eq!(
+        with_reasons,
+        vec![std::collections::BTreeMap::from([(
+            "unkeyed".to_owned(),
+            1
+        )])],
+        "one party names the pre-key drop as unkeyed, and nothing else: {counted:?}"
     );
     // packets_in counts every datagram the reactor read, the handshake included, so it only shows
     // the engine was reading; the four tapped and the one dropped are what prove all five arrived.
