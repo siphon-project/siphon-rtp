@@ -183,6 +183,11 @@ pub(super) async fn run_media_call<D>(
                         call.stop_play(&mut emitted);
                         emit_events(&mut emitted, &events, &app_events);
                     }
+                    MediaInput::Control(MediaControl::EndPlay(reason)) => {
+                        emitted.clear();
+                        call.end_play(reason, &mut emitted);
+                        emit_events(&mut emitted, &events, &app_events);
+                    }
                     MediaInput::Control(MediaControl::StopPlayId { play_id, reply }) => {
                         emitted.clear();
                         let stopped = call.stop_play_id(play_id, &mut emitted);

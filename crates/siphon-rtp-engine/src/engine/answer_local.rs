@@ -708,6 +708,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(replacing) => replacing,
             Err(refusal) => return *refusal,
         };
+        // The peer switching an armed call to T.38 (an image-only re-offer): the call is kept and
+        // the fax terminal starts, never a replacement on fresh audio ports.
+        if replacing {
+            if let Some(result) = self
+                .fax_switch("answer_local", client, call_id, sdp, profile)
+                .await
+            {
+                return result;
+            }
+        }
         // Soft per-client call quota — a new session, gated exactly like `offer` (A3 / DoS, docs §5).
         // Re-answering the client's own single-leg call adds no session (the old one is torn down
         // below), so it is admitted at a full quota.

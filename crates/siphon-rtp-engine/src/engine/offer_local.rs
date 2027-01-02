@@ -1135,6 +1135,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | Command::Query { .. }
             | Command::AttachX3 { .. }
             | Command::DetachX3 { .. }
+            // Answer `fax-not-answered` themselves, in the token their controller tests for.
+            | Command::FaxReceive { .. }
+            | Command::FaxStop { .. }
             | Command::OfferLocal { .. } => None,
             Command::Checkpoint { .. } => Some(error_result(
                 "checkpoint",

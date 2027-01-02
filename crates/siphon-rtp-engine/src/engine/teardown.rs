@@ -130,6 +130,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     streams: Vec::new(),
                     video_declined: None,
                     stream_id: None,
+                    fax_id: None,
+                    fax: None,
                 }
             }
             None => unknown_call(call_id),
@@ -448,6 +450,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.media.unmark_split(call_id);
         self.media.rtcp_relays().deregister(call_id);
         self.text.deregister(call_id);
+        // A fax on the call ends `call_ended`: a running terminal settles its file and reports
+        // itself, an armed one is reported here and leaves no file.
+        self.end_fax_with_call(call_id, call.owner, call.fax.as_ref())
+            .await;
         self.udptl.deregister(call_id);
         // …and the MCPTT floor legs, so a datagram on a freed floor endpoint is routed nowhere.
         self.conference.floors().deregister_call(call_id);

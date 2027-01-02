@@ -2993,6 +2993,34 @@ own copy of Layers 2–3. Layer 1 is where it differs, and that difference is th
   activity only for a datagram that cleared both gates — so a spoofed spray cannot extend a call's
   life, and a fax-only call (which by then carries no audio at all) is not reaped mid-transmission.
 
+### Layer 5g-ii — The engine as a fax terminal (`fax_receive`)
+When a single-leg call armed with `fax_receive` switches to T.38, the engine does not relay the image
+stream: it **terminates** it. The fax terminal (`fax_terminal.rs`) is the T.30 receiver, so unlike the
+relay it parses every datagram (UDPTL, then the T.38 IFP packet, then HDLC frames and page data) and
+answers on the same endpoint. The stream is the same inbound surface as Layer 5g, and it gets the same
+layers, in the same order, before any of those bytes are parsed:
+
+- **Layer 1:** `FlowAction::Redirect`, installed only after the terminal is registered (the first
+  datagram finds it), for the reasons Layer 5g gives. The terminals share the UDPTL relay's routing
+  table (`UdptlRegistry`, one endpoint lookup), so the single redirect dispatcher needs nothing new.
+- **Layer 2:** the image endpoint is gated to the address the re-offer's `m=image` signalled,
+  tightened to `received-from`, through the same `bridge_source_filter`.
+- **Layer 3:** the same learn-once `OpaqueLatch` (no SSRC, so never moved); an `asymmetric` caller
+  never learns and is answered at its signalled address. The terminal's answers go to the latched
+  source once there is one, else to the signalled address, and never anywhere else.
+- **Parsing after the gates.** Only a datagram that cleared both reaches the UDPTL and IFP decoders,
+  which are the fax crate's own and fuzzed there (`udptl_fuzz`, `t38_ifp_fuzz`); the page data goes to
+  the T.4/T.6 decoder (`t4_decode_fuzz`) and out to a TIFF writer whose output the crate checks with
+  third-party readers. A datagram that does not decode is dropped and counted, never fatal.
+- **Bounded.** The terminal's mailbox is bounded (256) and a full one drops the datagram, like the
+  relay's. Page decode and the TIFF append run on the blocking pool, one page at a time; the file is
+  written once, at the end, to `<path>.partial`, synced, then renamed, so a reader never sees a half
+  file.
+- **Liveness:** `Ingress::record` for every datagram, `Accepted` only past both gates, so a spoofed
+  spray neither keeps the call alive nor reaches the parser. The image endpoint joins the call's
+  endpoint set for the media-timeout sweep and teardown; teardown stops the terminal (`call_ended`,
+  nothing more is sent) and frees the endpoint.
+
 ### Layer 5h — The MCPTT floor-control stream of a forwarding-room seat
 A forwarding-room seat may offer `m=application <port> udp MCPTT` (3GPP TS 24.380 §14, SDP per
 TS 24.379), or the MCVideo transmission control stream, `m=application <port> udp MCVideo` (3GPP TS 24.581
@@ -3760,6 +3788,7 @@ incidental — they are the security property of each consumer:
 | SIPREC raw tee (`subscribe_*`) | in `handle`, after decrypt | plaintext, pre-transcode |
 | WebSocket tee (`attach_ws_tee`) | post-decode fan-out; on a crypto bridge, between the bridge's transforms | decoded PCM — on a bridge, decoded by the tee's own task from the plaintext RTP the engine **accepted** (after the gate, the latch and the crypto), exactly where the X3 tap sits |
 | Decoded recording (`start_recording`, `wav`) | the same two points as the tee | decoded PCM, written to disk. On a bridge it shares the tee's tap: an endpoint carries a set of plaintext taps keyed by consumer, so a tee and a recording coexist and each is removed without disturbing the other. The set moves with the endpoint when a renegotiation re-registers the bridge's flows |
+| Fax terminal (`fax_receive`) | in `FaxRegistry::dispatch`, after the source gate and the opaque latch (Layer 5g-ii) | the UDPTL the engine **accepted**, decoded into T.30 and page data, written to disk as TIFF Class F |
 | **Lawful interception (`attach_x3`)** | in `handle` after decrypt **and** after the authentication decision; plus both crypto bridges; in a conference room, on the seat's ingress right after the shared ingress chain accepted it and on the stream the room sends the seat, built and protected successfully, before it is queued; on a WebSocket-takeover leg, in `WsRegistry::dispatch` after the gate, the SRTP authentication and the latch, and in the bridge's drain task on the plaintext packet it sent, after it was protected and before the datagram goes out | plaintext RTP the engine **accepted**, and what the engine **sent** the seat |
 
 The X3 tap is the strictest, and deliberately so. It must never deliver ciphertext (the agency has
@@ -3780,7 +3809,7 @@ unsignalled source. See [Lawful interception](lawful-interception.md).
 The `Forward` fast path counts its own drops. A `Redirect` endpoint does not: the datapath counts the
 datagram as received and hands it on, and admission is decided by the consumer. So every consumer —
 the media pipeline and its companion RTCP relays, the SDES and DTLS bridges, the conference (audio
-and text), the text relay, the fax relay and the WebSocket takeover — reports each datagram through
+and text), the text relay, the fax relay and terminal and the WebSocket takeover — reports each datagram through
 `ingress::Ingress::record`, and `packets_dropped` means the same thing whichever path a leg is on.
 Before this, only the SDES bridge counted, so a locally answered leg whose peer signalled an address
 it never sent from ended with `packets_in` climbing, nothing sent and `packets_dropped: 0` — a number

@@ -1163,6 +1163,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // B was shown its own numbers where it had agreed some; A's stay A's.
                 payload_type_map: PayloadTypeMap::from_presentation(Party::Far, &presented_changes),
                 instance: super::next_call_instance(),
+                fax: None,
             }),
         );
         self.index_new_call(&call_id, client);

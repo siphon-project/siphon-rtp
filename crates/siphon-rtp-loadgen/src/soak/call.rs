@@ -919,6 +919,8 @@ mod tests {
             streams: Vec::new(),
             video_declined: None,
             stream_id: None,
+            fax_id: None,
+            fax: None,
         };
         assert!(reply_media("offer", &reply).is_err());
         assert!(reply_media(

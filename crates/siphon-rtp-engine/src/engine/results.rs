@@ -14,6 +14,8 @@ pub(super) fn ok_sdp(sdp: String, to_tag: Option<String>) -> CmdResult {
         streams: Vec::new(),
         video_declined: None,
         stream_id: None,
+        fax_id: None,
+        fax: None,
     }
 }
 
@@ -29,6 +31,8 @@ pub(super) fn ok_recording(recording_id: String) -> CmdResult {
         streams: Vec::new(),
         video_declined: None,
         stream_id: None,
+        fax_id: None,
+        fax: None,
     }
 }
 
@@ -44,6 +48,8 @@ pub(super) fn ok_stream(stream_id: u16) -> CmdResult {
         streams: Vec::new(),
         video_declined: None,
         stream_id: Some(stream_id),
+        fax_id: None,
+        fax: None,
     }
 }
 
@@ -59,5 +65,7 @@ pub(super) fn ok_empty() -> CmdResult {
         streams: Vec::new(),
         video_declined: None,
         stream_id: None,
+        fax_id: None,
+        fax: None,
     }
 }

@@ -1458,6 +1458,8 @@ fn the_declined_video_and_crypto_cleanups_keep_an_lf_only_description_lf_only() 
         streams: vec![],
         video_declined: None,
         stream_id: None,
+        fax_id: None,
+        fax: None,
     };
     let cleaned = crate::engine::join_leg::reoffer::without_crypto(
         crate::engine::join_leg::reoffer::with_bare_declined_video(reply),

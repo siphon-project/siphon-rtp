@@ -136,6 +136,24 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   not rates). `stop` ends a session from either side: what has not gone out is dropped, a signal on
   the line ends with `no-signal`, DCN follows, and the session fails as `Stopped`. `FailReason` gains
   a stable `code()` and a `Display` with its detail, and both terminals expose `negotiated()`.
+- **Fax reception over T.38: `fax_receive` and `fax_stop`.** `fax_receive` arms a single-leg call
+  the engine answered as a fax receiver and returns a `fax_id`. The peer's switch to T.38 (an
+  image-only re-offer, delivered as another `answer_local`, or a `reoffer` from the call's party) then
+  keeps the call instead of replacing it: the audio stops, one image endpoint is bound, the answer
+  states the engine's own T.38 parameters by the offer/answer rules of T.38 Annex D, and the engine's
+  T.30 receiver runs on the stream behind the same source gate and learn-once latch as the T.38
+  relay. Pages go into a TIFF Class F file, written at the end to `<path>.partial`, synced and
+  renamed, so `fax_completed` only ever names a whole file; a failed fax keeps its whole pages and
+  names them in `fax_failed`. Events `fax_transport_changed`, `fax_page`, `fax_completed` and
+  `fax_failed`, each carrying the `sip_call_id` given to `fax_receive` (else the call's own) so a
+  controller files them under its dialog; `query` reports an armed or running fax; prompts and recordings end with reason `fax`
+  when a fax is armed, and verbs that would talk over it or move its media are refused
+  `fax-active`. Refusals are `<verb>: fax-<token>: ...`. An image-only re-offer on a call with no
+  fax armed is refused `fax-not-armed` rather than failing to parse. Proto: new commands, events,
+  `CmdResult::Ok` fields `fax_id` and `fax`, and the `fax` reason on `PlayEndReason` and
+  `RecordingEndReason`. Fax state is not checkpointed for HA. Tested end to end against a live T.38
+  sender over the loopback datapath; Pillow and ImageMagick read the files the engine wrote back to
+  the rows sent.
 
 ### Fixed
 
