@@ -119,6 +119,11 @@ fn our_value(field: &str, frame: &Frame<'_>) -> String {
         "t30.fif.number" => {
             let mut number = String::new();
             ident::decode(frame.fif, &mut number).unwrap();
+            // Decoding trims the padding, so also require our encoding of the number to be the
+            // sender's octets: the padding side is only visible here.
+            let mut encoded = Vec::new();
+            ident::encode(&number, &mut encoded).unwrap();
+            assert_eq!(encoded, frame.fif, "ident {number} re-encoded");
             number
         }
         "t30.fif.rtif" => yes_no(caps().t38()),

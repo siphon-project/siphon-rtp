@@ -5,7 +5,7 @@
 //! UDPTL decode, in-order delivery and IFP decode with a walk of its fields; on send, the IFP encode
 //! and the UDPTL encode with redundancy. The datagram is an ECM page frame (a 256-octet HDLC frame)
 //! with two secondaries. After receive, the T.30 step: HDLC reassembly of the page frame's fields and
-//! the FCD frame parse. Building the input runs in the `setup` fn and is not counted. See the CI
+//! the FCD frame parse; and the receiver taking one packet of non-ECM page data. Building the input runs in the `setup` fn and is not counted. See the CI
 //! `perf-gate` job.
 
 #![allow(
@@ -19,7 +19,7 @@ use iai_callgrind::{
 };
 use std::hint::black_box;
 
-use siphon_rtp_fax::t30::{FcdFrame, Frame};
+use siphon_rtp_fax::t30::{FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, MessageType, Syntax,
     UdptlPacket, UdptlReceiver, UdptlSender,
@@ -154,7 +154,40 @@ fn t30_receive(mut assembler: HdlcAssembler) {
     black_box(octets);
 }
 
-library_benchmark_group!(name = fax; benchmarks = udptl_receive, udptl_send, t30_receive);
+/// A receiver in the middle of a page: DCS (V.17 14400) accepted, TCF passed, page data flowing.
+fn receiver_setup() -> Receiver {
+    let mut receiver = Receiver::new(ReceiverConfig {
+        send_ced: false,
+        ..ReceiverConfig::default()
+    })
+    .expect("valid config");
+    receiver.start(0);
+    receiver.frame(
+        Frame {
+            final_frame: true,
+            fcf: Fcf::Dcs,
+            x: true,
+            fif: &[0x00, 0x47, 0x1E],
+        },
+        100,
+    );
+    receiver.image_data(&[0; 2700], 200);
+    receiver.image_end(1_700);
+    assert_eq!(receiver.image_data(&[0x5a; 53], 1_800), ImageData::Page);
+    receiver
+}
+
+#[library_benchmark]
+#[bench::page_data(setup = receiver_setup)]
+fn t30_receiver_page_data(mut receiver: Receiver) {
+    // One packet of page data as spandsp paces it at 14 400 bit/s: 53 octets.
+    black_box(receiver.image_data(black_box(&[0x5a; 53]), 1_900));
+}
+
+library_benchmark_group!(
+    name = fax;
+    benchmarks = udptl_receive, udptl_send, t30_receive, t30_receiver_page_data
+);
 
 main!(
     config = LibraryBenchmarkConfig::default()
