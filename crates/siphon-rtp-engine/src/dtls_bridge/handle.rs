@@ -300,8 +300,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // and its own `secure_pending` gate would drop it a second time).
         if let Direction::Pipeline { target, keyed, .. } = &direction {
             if !keyed.load(std::sync::atomic::Ordering::SeqCst) {
-                // Handshake not complete — no key, drop the media.
-                self.datapath.note_dropped(packet.endpoint);
+                // Handshake not complete — no key, drop the media, and say so in the CDR: a
+                // pipeline leg's owner never sees it, so it cannot count it itself.
+                self.count_drop(packet.endpoint, crate::ingress::DropReason::Unkeyed);
                 return;
             }
             target.dispatch(packet);

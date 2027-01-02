@@ -436,6 +436,9 @@ pub struct DtlsBridge<D: Datapath> {
     scratch: ScratchPool,
     /// One event per key that landed or leg that went away, for [`Self::wait_for_key`].
     key_signal: KeySignal,
+    /// Per endpoint, why the bridge dropped datagrams it counted by reason, for the end-of-call
+    /// CDR ([`Self::drop_reasons`]). Made on the first counted drop, forgotten with the endpoint.
+    drops: DashMap<EndpointId, Arc<crate::ingress::DropReasons>>,
 }
 
 /// How a wait for a leg's DTLS key ended.
@@ -482,6 +485,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             floor_channels: DashMap::new(),
             scratch: ScratchPool::default(),
             key_signal: Arc::new(tokio::sync::watch::Sender::new(0)),
+            drops: DashMap::new(),
         }
     }
 
@@ -1092,9 +1096,35 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             self.flows.remove(&endpoint);
             self.destinations.remove(&endpoint);
             self.floor_channels.remove(&endpoint);
+            self.drops.remove(&endpoint);
             self.retire(endpoint);
         }
         announce(&self.key_signal);
+    }
+
+    /// Count a datagram the bridge dropped on `endpoint` under `reason`, on top of the datapath's
+    /// total it is also counted in.
+    fn count_drop(&self, endpoint: EndpointId, reason: crate::ingress::DropReason) {
+        self.datapath.note_dropped(endpoint);
+        self.drops.entry(endpoint).or_default().count(reason);
+    }
+
+    /// Why `endpoint`'s datagrams were dropped by this bridge, by reason, for the drops it counts
+    /// that way (today the media a pipeline leg receives before its handshake keys it). Read by the
+    /// end-of-call CDR before the endpoint is deregistered.
+    #[must_use]
+    pub fn drop_reasons(&self, endpoint: EndpointId) -> Vec<(&'static str, u64)> {
+        self.drops
+            .get(&endpoint)
+            .map(|drops| drops.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Endpoints holding a drop breakdown; drains to zero with the legs, like
+    /// [`Self::session_count`].
+    #[must_use]
+    pub fn drop_breakdown_count(&self) -> usize {
+        self.drops.len()
     }
 
     /// DTLS driver tasks currently owned (one per live association): the leak soak reads it, and it
@@ -3795,6 +3825,64 @@ mod tests {
             Some("no DTLS flow on the endpoint"),
             "a pipeline flow owns only the secure endpoint"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn media_before_a_pipeline_leg_is_keyed_is_counted_unkeyed_once_and_nothing_else_is() {
+        let datapath = UdpLoopbackDatapath::new();
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let bridge = DtlsBridge::new(datapath.clone());
+        let media = Arc::new(crate::media_pipeline::MediaRegistry::default());
+        bridge.register_for_pipeline(
+            hand_over_plan(&secure, &plain),
+            PipelineTarget::Call {
+                media,
+                call_id: "call".to_string(),
+                party: KeyedParty::SoleParty,
+            },
+        );
+        let packet = |source: SocketAddr, sequence: u16| RxPacket {
+            endpoint: secure.id,
+            source,
+            arrival: 0,
+            data: Bytes::from(rtp(sequence, 0x1234)),
+        };
+        let peer = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 40000));
+        let stranger = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 9), 40000));
+        let dropped = || {
+            datapath
+                .stats(secure.id)
+                .map_or(0, |stats| stats.packets_dropped)
+        };
+
+        // A stranger is refused by the source gate: dropped, but not for want of a key.
+        bridge.handle(packet(stranger, 1)).await;
+        assert_eq!(dropped(), 1);
+        assert!(
+            bridge.drop_reasons(secure.id).is_empty(),
+            "the source gate has no reason here"
+        );
+
+        // The signalled peer's media before the key: dropped and counted as unkeyed, once.
+        bridge.handle(packet(peer, 2)).await;
+        assert_eq!(dropped(), 2, "still in the datapath's total");
+        assert_eq!(bridge.drop_reasons(secure.id), vec![("unkeyed", 1)]);
+
+        // Keyed: the same peer's media goes to the owner, and the count stands.
+        if let Some(flow) = bridge.flows.get(&secure.id) {
+            if let Direction::Pipeline { keyed, .. } = &flow.direction {
+                keyed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        bridge.handle(packet(peer, 3)).await;
+        assert_eq!(bridge.drop_reasons(secure.id), vec![("unkeyed", 1)]);
+
+        // The breakdown goes with the endpoint.
+        assert_eq!(bridge.drop_breakdown_count(), 1);
+        bridge.deregister([secure.id, plain.id]);
+        assert_eq!(bridge.drop_breakdown_count(), 0);
+        assert!(bridge.drop_reasons(secure.id).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
