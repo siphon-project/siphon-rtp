@@ -5,7 +5,8 @@ the ITU-T T.38 Internet Facsimile Protocol (IFP) packet codec, for both the 1998
 syntax, the UDPTL transport of T.38 Annex A with redundancy recovery, and the ITU-T T.30 frames
 T.38 carries: HDLC reassembly, signals, the DIS/DTC/DCS capability field, identifications and the
 error correction mode frames. On top of them, the called terminal's T.30 procedure as a sans-I/O
-state machine, with and without error correction mode.
+state machine, with and without error correction mode, and that terminal bound to a UDPTL stream:
+datagrams in, page data out, its answers paced onto the wire at the rate a modem would send them.
 
 Encoded with BASIC-ALIGNED PER (ITU-T X.691), as T.38 clause 7.1 specifies. Decoding borrows from
 the datagram and allocates nothing. Dependency-light (only `thiserror`). Zero C.

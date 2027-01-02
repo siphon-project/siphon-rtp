@@ -7,13 +7,14 @@
 
 #![allow(clippy::expect_used)]
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use siphon_rtp_fax::t30::{
     FcdFrame, Fcf, Frame, ImageData, PartialPageSignal, PostMessage, Receiver, ReceiverConfig,
 };
+use siphon_rtp_fax::terminal::{LinkConfig, PageData, ReceivingConfig, ReceivingTerminal};
 use siphon_rtp_fax::{
-    DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, MessageType, Syntax,
-    UdptlPacket, UdptlReceiver, UdptlSender,
+    DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType,
+    Syntax, UdptlPacket, UdptlReceiver, UdptlSender,
 };
 
 fn page_frame_ifp() -> Vec<u8> {
@@ -237,11 +238,167 @@ fn ecm_benchmarks(criterion: &mut Criterion) {
     });
 }
 
+/// The far end's datagram for one IFP packet: 2002 syntax, redundancy 2.
+fn peer_datagram(
+    peer: &mut UdptlSender,
+    message: MessageType,
+    fields: &[DataField<'_>],
+) -> Vec<u8> {
+    let mut ifp = Vec::new();
+    IfpPacket::encode(message, fields, Syntax::Syntax2002, &mut ifp).expect("encodes");
+    let mut datagram = Vec::new();
+    peer.encode(&ifp, &mut datagram).expect("fits");
+    datagram
+}
+
+/// A whole HDLC frame and its FCS-OK in one datagram, the way a gateway packs an ECM frame.
+fn frame_datagram(peer: &mut UdptlSender, rate: DataRate, frame: &Frame<'_>) -> Vec<u8> {
+    let mut octets = Vec::new();
+    frame.encode(&mut octets);
+    peer_datagram(
+        peer,
+        MessageType::Data(rate),
+        &[
+            DataField {
+                field_type: FieldType::HdlcData,
+                data: Some(&octets),
+            },
+            DataField {
+                field_type: FieldType::HdlcFcsOk,
+                data: None,
+            },
+        ],
+    )
+}
+
+fn fcd(fif: &[u8]) -> Frame<'_> {
+    Frame {
+        final_frame: false,
+        fcf: Fcf::Fcd,
+        x: false,
+        fif,
+    }
+}
+
+/// A receiving terminal that took the v2-ecm fixture's DCS (ECM, 256-octet frames), its training
+/// and frame 0 of the first block, all as datagrams; and the far end that sent them.
+fn ecm_terminal() -> (ReceivingTerminal, UdptlSender) {
+    let mut terminal = ReceivingTerminal::new(ReceivingConfig {
+        link: LinkConfig {
+            version: 2,
+            redundancy: 2,
+            max_datagram: 1_400,
+        },
+        receiver: ReceiverConfig {
+            send_ced: false,
+            ..ReceiverConfig::default()
+        },
+    })
+    .expect("valid config");
+    let mut peer = UdptlSender::new(2, 1_400);
+    let zeros = [0u8; 270];
+    let mut datagrams = vec![
+        peer_datagram(
+            &mut peer,
+            MessageType::Indicator(Indicator::V21Preamble),
+            &[],
+        ),
+        frame_datagram(
+            &mut peer,
+            DataRate::V21,
+            &Frame {
+                final_frame: true,
+                fcf: Fcf::Dcs,
+                x: true,
+                fif: &[0x00, 0x46, 0x1F, 0x22],
+            },
+        ),
+        peer_datagram(
+            &mut peer,
+            MessageType::Indicator(Indicator::V17LongTraining14400),
+            &[],
+        ),
+    ];
+    for _ in 0..10 {
+        datagrams.push(peer_datagram(
+            &mut peer,
+            MessageType::Data(DataRate::V17At14400),
+            &[DataField {
+                field_type: FieldType::T4NonEcmData,
+                data: Some(&zeros),
+            }],
+        ));
+    }
+    datagrams.push(peer_datagram(
+        &mut peer,
+        MessageType::Data(DataRate::V17At14400),
+        &[DataField {
+            field_type: FieldType::T4NonEcmSignalEnd,
+            data: None,
+        }],
+    ));
+    let mut fif = [0x5au8; 257];
+    fif[0] = 0;
+    datagrams.push(frame_datagram(&mut peer, DataRate::V17At14400, &fcd(&fif)));
+    terminal.start(0);
+    for (index, datagram) in (1u64..).zip(&datagrams) {
+        terminal
+            .receive(datagram, index * 20, |_| {})
+            .expect("udptl");
+    }
+    while terminal.poll_event().is_some() {}
+    let mut out = Vec::new();
+    while terminal.poll_transmit(1_000, &mut out).expect("fits") {
+        out.clear();
+    }
+    (terminal, peer)
+}
+
+fn terminal_benchmarks(criterion: &mut Criterion) {
+    // One ECM block through the whole receive path: 256 datagrams, each an FCD frame with two
+    // redundant secondaries, through UDPTL, IFP, HDLC reassembly and the block store. Divide by 256
+    // for the cost of a datagram. The terminal is set up afresh per batch (not timed): a datagram
+    // can be taken only once, its sequence number then being behind.
+    criterion.bench_function("terminal_receive_ecm_block", |bencher| {
+        bencher.iter_batched(
+            || {
+                let (terminal, mut peer) = ecm_terminal();
+                let mut fif = [0x5au8; 257];
+                let datagrams: Vec<Vec<u8>> = (1..=u8::MAX)
+                    .chain([0])
+                    .map(|number| {
+                        fif[0] = number.reverse_bits();
+                        frame_datagram(&mut peer, DataRate::V17At14400, &fcd(&fif))
+                    })
+                    .collect();
+                (terminal, datagrams)
+            },
+            |(mut terminal, datagrams)| {
+                let mut octets = 0usize;
+                for datagram in &datagrams {
+                    terminal
+                        .receive(black_box(datagram), 2_000, |data| {
+                            if let PageData::Data(data) = data {
+                                octets += data.len();
+                            }
+                        })
+                        .expect("udptl");
+                }
+                black_box(octets);
+                // Returned, so the drop is not timed.
+                terminal
+            },
+            BatchSize::LargeInput,
+        );
+    });
+}
+
 criterion_group!(
     benches,
     benchmarks,
     t30_benchmarks,
     receiver_benchmarks,
-    ecm_benchmarks
+    ecm_benchmarks,
+    terminal_benchmarks
 );
 criterion_main!(benches);
